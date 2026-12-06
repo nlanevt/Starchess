@@ -9,6 +9,7 @@
 #include <chrono>
 #include <thread>
 #include <mutex>
+#include <atomic>
 #include "Int343_64.h"
 #include "constants.h"
 #include "utils.h"
@@ -414,22 +415,70 @@ static inline void HandlePVMove(char id, int ply, long move) {
  
  ==================================
 \**********************************/
- enum {HASH_ALPHA, HASH_BETA, HASH_EXACT};
-#define NO_HASH 80000
+enum {HASH_ALPHA, HASH_BETA, HASH_EXACT};
 
-U64 piece_keys[12][343]; //GLOBAL
+// Modelled on Stockfish's tt.cpp: 4-entry clusters, lockless (key ^ data) entries, generation aging.
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#define TT_SIZE_MB 64  // Mobile
+#else
+#define TT_SIZE_MB 256
+#endif
+
+#define TT_CLUSTER_SIZE 4
+#define TT_CLUSTER_COUNT ((TT_SIZE_MB * 1024ULL * 1024ULL) / 64) // 64-byte clusters, power of two
+#define TT_SCORE_OFFSET 131072 // Score stored in 18 bits
+#define MATE_BOUND (MATE_VALUE - 1000)
 
 struct TTEntry {
-    U64 key;
-    uint16_t turn;
-    uint8_t depth;
+    atomic<U64> check; // key ^ data
+    atomic<U64> data;  // move (28 bits) | score (18) | depth + 1 (8) | flag (2) | generation (8)
+};
+
+struct alignas(64) TTCluster {
+    TTEntry entries[TT_CLUSTER_SIZE];
+};
+
+static TTCluster TransTable[TT_CLUSTER_COUNT];
+extern bool TIMEOUT_STOPPED;
+extern bool ABORT_GAME;
+static uint8_t TT_GENERATION = 0;
+
+struct TTData {
+    bool hit;
+    long move;
     int score;
+    int depth;
     char flag;
 };
 
-// hash table size
-#define HASH_SIZE 0x800000 //0x800000
-TTEntry TransTable[HASH_SIZE][2];
+#define TTDataMove(data) ((long)((data) & 0xFFFFFFFULL))
+#define TTDataScore(data) ((int)(((data) >> 28) & 0x3FFFFULL) - TT_SCORE_OFFSET)
+#define TTDataDepth8(data) ((int)(((data) >> 46) & 0xFFULL)) // depth + 1; 0 = empty
+#define TTDataFlag(data) ((char)(((data) >> 54) & 0x3ULL))
+#define TTDataGeneration(data) ((uint8_t)((data) >> 56))
+
+static inline U64 PackTTData(long move, int score, int depth, char flag) {
+    return ((U64)move & 0xFFFFFFFULL)
+         | ((U64)(score + TT_SCORE_OFFSET) << 28)
+         | ((U64)(depth + 1) << 46)
+         | ((U64)flag << 54)
+         | ((U64)TT_GENERATION << 56);
+}
+
+// Mate scores are stored relative to the node, not the root
+static inline int value_to_tt(int score, int ply) {
+    return (score >= MATE_BOUND) ? score + ply : (score <= -MATE_BOUND) ? score - ply : score;
+}
+
+static inline int value_from_tt(int score, int ply) {
+    return (score >= MATE_BOUND) ? score - ply : (score <= -MATE_BOUND) ? score + ply : score;
+}
+
+U64 piece_keys[12][343]; //GLOBAL
+U64 side_key; // Black to move
 
 // init random hash keys
 void init_random_keys()
@@ -445,9 +494,11 @@ void init_random_keys()
             // init random piece keys
             piece_keys[piece][block] = get_random_U64_number();
     }
+
+    side_key = get_random_U64_number();
 }
 
-U64 BuildTranspositionKey() {
+U64 BuildTranspositionKey(char side) {
     U64 key = 0;
     Int343 bitboard;
     int block;
@@ -458,67 +509,98 @@ U64 BuildTranspositionKey() {
         }
     }
 
-    return key;
+    return (side == black) ? key ^ side_key : key;
 }
 
 static inline U64 MakeTTKey(U64 initial_key, long move) {
     if (move == NO_MOVE) return initial_key;
 
     char side = get_move_side(move);
-    U64 trans_key = initial_key ^ side;
-    if (IsNullMove(move)) return trans_key;
-
-    char exact_type = tti(side, get_move_piece(move));
+    char type = get_move_piece(move);
     char capture = get_move_capture(move);
+    char promotion = get_move_promotion(move);
     int source = get_move_source(move);
     int target = get_move_target(move);
 
-    trans_key = trans_key ^ (piece_keys[exact_type][source]) ^ (piece_keys[exact_type][target]);
-    return (IsCapture(capture)) ? trans_key ^ (piece_keys[tti(side, capture)][target]) : trans_key;
+    U64 key = initial_key ^ side_key;
+    key ^= piece_keys[tti(side, type)][source];
+    char arriving = promotion ? I : type;
+    key ^= piece_keys[tti(side, arriving)][target];
+    if (IsCapture(capture)) key ^= piece_keys[tti(!side, capture)][target];
+    return key;
 }
 
-static inline TTEntry* GetTTEntry(U64 key) {
-    TTEntry *tt_entry = &TransTable[key % HASH_SIZE][0];
-    if (tt_entry->turn == TURN && tt_entry->key != key) tt_entry = &TransTable[key % HASH_SIZE][1];
-    return tt_entry;
-}
+#define MakeNullMoveKey(key) ((key) ^ side_key)
 
-//hash_key = prev_key ^ (piece_key + dst);
 void ClearTranspositionTable() {
-    for (int i = 0; i < HASH_SIZE; i++) {
-        TransTable[i][0] = {0, 0, 0, 0, 0};
-        TransTable[i][1] = {0, 0, 0, 0, 0};
-    }
-}
-
-//We add by one so the TT is checked as not emptry, i.e. non-zero
-#define TT_TURN() (TURN+1)
-#define IsSameTurn(tt_entry) (tt_entry->turn == TT_TURN())
-
-static inline void WriteToHashTable(U64 hash_key, int ply_depth, int score, int alpha, int beta) {
-    //Replace tt entry if its an untouched entry or if the current depth is greater than whats in the entry
-    TTEntry * tt_entry = GetTTEntry(hash_key);
-    if (!IsSameTurn(tt_entry)) {
-        tt_entry->key = hash_key;
-        tt_entry->turn = TT_TURN(); //Add by one so its stored as non-zero, hence not empty
-        tt_entry->depth = ply_depth;
-
-        if (score >= beta) {
-            tt_entry->score = beta;
-            tt_entry->flag = HASH_BETA;
-        }
-        else if (score > alpha) {
-            tt_entry->score = score;
-            tt_entry->flag = HASH_EXACT;
-        }
-        else {
-            tt_entry->score = alpha;
-            tt_entry->score = HASH_ALPHA;
+    for (U64 c = 0; c < TT_CLUSTER_COUNT; c++) {
+        for (int i = 0; i < TT_CLUSTER_SIZE; i++) {
+            TransTable[c].entries[i].check.store(0, memory_order_relaxed);
+            TransTable[c].entries[i].data.store(0, memory_order_relaxed);
         }
     }
+    TT_GENERATION = 0;
 }
 
-#define GetTableValue(tt_entry, hash_key) ((tt_entry->key == hash_key && IsSameTurn(tt_entry)) ? tt_entry->score : NO_HASH)
+void NewSearchTranspositionTable() {
+    TT_GENERATION++;
+}
+
+// ply = plies from the root
+static inline TTData ProbeTT(U64 key, int ply) {
+    TTCluster &cluster = TransTable[key & (TT_CLUSTER_COUNT - 1)];
+    for (int i = 0; i < TT_CLUSTER_SIZE; i++) {
+        U64 data = cluster.entries[i].data.load(memory_order_relaxed);
+        U64 check = cluster.entries[i].check.load(memory_order_relaxed);
+        if (data != 0 && (check ^ data) == key) {
+            return {true, TTDataMove(data), value_from_tt(TTDataScore(data), ply), TTDataDepth8(data) - 1, TTDataFlag(data)};
+        }
+    }
+    return {false, 0, 0, -1, HASH_ALPHA};
+}
+
+static inline void WriteToHashTable(U64 hash_key, int ply_depth, int score, int alpha, int beta, long move, int ply) {
+    if (TIMEOUT_STOPPED || ABORT_GAME) return; // Stopped searches give unreliable scores
+
+    char flag;
+    if (score >= beta) { score = beta; flag = HASH_BETA; }
+    else if (score > alpha) { flag = HASH_EXACT; }
+    else { score = alpha; flag = HASH_ALPHA; }
+
+    if (ply_depth < 0) ply_depth = 0;
+    if (ply_depth > 254) ply_depth = 254;
+
+    TTCluster &cluster = TransTable[hash_key & (TT_CLUSTER_COUNT - 1)];
+    TTEntry *replace = &cluster.entries[0];
+    int replace_value = 1 << 30;
+
+    for (int i = 0; i < TT_CLUSTER_SIZE; i++) {
+        TTEntry &entry = cluster.entries[i];
+        U64 data = entry.data.load(memory_order_relaxed);
+        U64 check = entry.check.load(memory_order_relaxed);
+
+        if (data != 0 && (check ^ data) == hash_key) { // Same position
+            if (flag != HASH_EXACT && TTDataGeneration(data) == TT_GENERATION && ply_depth + 2 < TTDataDepth8(data) - 1) return;
+            if (move == 0) move = TTDataMove(data);
+            replace = &entry;
+            break;
+        }
+
+        int age = (uint8_t)(TT_GENERATION - TTDataGeneration(data));
+        int value = (data == 0) ? -(1 << 20) : TTDataDepth8(data) - 8 * age;
+        if (value < replace_value) {
+            replace_value = value;
+            replace = &entry;
+        }
+    }
+
+    U64 data = PackTTData(move, value_to_tt(score, ply), ply_depth, flag);
+    replace->data.store(data, memory_order_relaxed);
+    replace->check.store(hash_key ^ data, memory_order_relaxed);
+}
+
+// Use a stored score as the static eval when its bound allows
+#define TTImprovesEval(tt, eval) ((tt).hit && ((tt).flag == HASH_EXACT || ((tt).flag == HASH_BETA && (tt).score > (eval)) || ((tt).flag == HASH_ALPHA && (tt).score < (eval))))
 
 /**********************************\
  ==================================
@@ -1111,34 +1193,30 @@ void ClearTimeNodeValues() {
 
 #define FutilityMoveCount(improving, depth) (improving ? (9 + depth * depth) : (9 + depth * depth) / 2)
 
-static inline int QSearch(char id, int ply_depth, int list_index, char side, U64 hash_key, int alpha, int beta) {
+static inline int QSearch(char id, int ply_depth, int list_index, int ply, char side, U64 hash_key, int alpha, int beta) {
     if (ABORT_GAME) return 0;
 
     const bool PvNode = beta - alpha > 1;
 
-    //Transposition Table Lookup
-    const TTEntry * tt_entry = GetTTEntry(hash_key);
-    const int ttValue = GetTableValue(tt_entry, hash_key);
-    if (!PvNode && tt_entry->depth >= ply_depth && ttValue != NO_HASH) {
-        if (tt_entry->flag == HASH_EXACT) return ttValue;
-        if (tt_entry->flag == HASH_ALPHA && ttValue <= alpha) return alpha;
-        if (tt_entry->flag == HASH_BETA && ttValue >= beta) return beta;
+    //Transposition Table Lookup (any depth will do here)
+    const TTData tt = ProbeTT(hash_key, ply);
+    if (!PvNode && tt.hit) {
+        if (tt.flag == HASH_EXACT) return tt.score;
+        if (tt.flag == HASH_ALPHA && tt.score <= alpha) return alpha;
+        if (tt.flag == HASH_BETA && tt.score >= beta) return beta;
     }
 
     globals[id].nodes_searched++;
 
     int static_eval = Evaluation(id, side, true);
 
-    // Note: ttValue at this point is no_hash AND a dpeth less than ply_depth, so not good enough for an
-    // early return, but still useful.
-    // We use ttValue as the evaluation if it is better.
-    if (ttValue != NO_HASH && ttValue > static_eval) static_eval = ttValue; 
+    if (TTImprovesEval(tt, static_eval)) static_eval = tt.score;
 
     if (ply_depth <= 0 || StopGame(id) || list_index >= QDEPTH) return static_eval;
 
     int initial_alpha = alpha;
     if (static_eval >= beta) {
-        WriteToHashTable(hash_key, ply_depth, static_eval, alpha, beta);
+        WriteToHashTable(hash_key, 0, static_eval, alpha, beta, 0, ply);
         return beta;
     }
     if (static_eval < alpha - 1000) return alpha;//Delta pruning
@@ -1150,6 +1228,7 @@ static inline int QSearch(char id, int ply_depth, int list_index, char side, U64
     int sphere_source = GetSphereSource(id, side);
     int legal_moves = 0;
     int score = 0;
+    long best_move = 0;
     for (int i = 0; i < globals[id].qstack[list_index].count; i++) {
         move = globals[id].qstack[list_index].moves[i].encoding;
         type = get_move_piece(move);
@@ -1173,25 +1252,26 @@ static inline int QSearch(char id, int ply_depth, int list_index, char side, U64
 
         new_key = MakeTTKey(hash_key, move);
 
-        score = -QSearch(id, ply_depth-1, list_index+1, !side, new_key, -beta, -alpha);
+        score = -QSearch(id, ply_depth-1, list_index+1, ply+1, !side, new_key, -beta, -alpha);
 
         ReverseMove(id, side, type, capture, promotion, source, target);
 
         legal_moves++;
 
         if (score >= beta) {
-            WriteToHashTable(hash_key, ply_depth, score, alpha, beta);
+            WriteToHashTable(hash_key, 0, score, alpha, beta, move, ply);
             globals[id].qstack[list_index].Clear();
             return beta;
         }
 
         if (score > alpha) {
             alpha = score;
+            best_move = move;
             if (!PvNode) break; //In general, the best move won't go up in later (weaker) moves due to MVVLVA move ordering
         }
     }
 
-    WriteToHashTable(hash_key, ply_depth, alpha, initial_alpha, beta);
+    WriteToHashTable(hash_key, 0, alpha, initial_alpha, beta, best_move, ply);
 
     globals[id].qstack[list_index].Clear();
     return alpha;
@@ -1199,7 +1279,7 @@ static inline int QSearch(char id, int ply_depth, int list_index, char side, U64
 
 static inline int SubSearch(const char id, const int ply_depth, const int list_index, const char side, const U64 hash_key, const bool CanDoNullMove, int alpha, int beta) {
      if (ABORT_GAME) return 0;
-     if (ply_depth <= 0 || StopGame(id) || list_index >= DEPTH) return QSearch(id, QDEPTH, 0, side, hash_key, alpha, beta);
+     if (ply_depth <= 0 || StopGame(id) || list_index >= DEPTH) return QSearch(id, QDEPTH, 0, list_index, side, hash_key, alpha, beta);
 
     //Set PV Length. This must occur here at the top.
     int ply = (list_index < DEPTH) ? list_index : DEPTH-1; 
@@ -1207,26 +1287,25 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
     const bool PvNode = beta - alpha > 1;
 
     //Transposition Table Lookup
-    const TTEntry * tt_entry = GetTTEntry(hash_key);
-    const int ttValue = GetTableValue(tt_entry, hash_key);
-    if (!PvNode && tt_entry->depth >= ply_depth && ttValue != NO_HASH) {
-        if (tt_entry->flag == HASH_EXACT) return ttValue;
-        if (tt_entry->flag == HASH_ALPHA && ttValue <= alpha) return alpha;
-        if (tt_entry->flag == HASH_BETA && ttValue >= beta) return beta;
+    const TTData tt = ProbeTT(hash_key, list_index);
+    if (!PvNode && tt.hit && tt.depth >= ply_depth) {
+        if (tt.flag == HASH_EXACT) return tt.score;
+        if (tt.flag == HASH_ALPHA && tt.score <= alpha) return alpha;
+        if (tt.flag == HASH_BETA && tt.score >= beta) return beta;
     }
 
     globals[id].nodes_searched++;
 
-    // Mate Distance Pruning;
-    if (alpha < -MATE_VALUE + (globals[id].total_depth - ply_depth)) alpha = -MATE_VALUE + (globals[id].total_depth - ply_depth);
-    if (beta > MATE_VALUE - (globals[id].total_depth - ply_depth) - 1) beta = MATE_VALUE - (globals[id].total_depth - ply_depth) - 1;
+    // Mate Distance Pruning
+    if (alpha < -MATE_VALUE + list_index) alpha = -MATE_VALUE + list_index;
+    if (beta > MATE_VALUE - list_index - 1) beta = MATE_VALUE - list_index - 1;
     if (alpha >= beta) return alpha;
     
     int sphere_source = GetSphereSource(id, side);
     bool in_check = is_block_attacked(id, sphere_source, !side);
 
     int static_eval = Evaluation(id, side, false);
-    if (ttValue != NO_HASH && ttValue > static_eval) static_eval = ttValue;
+    if (TTImprovesEval(tt, static_eval)) static_eval = tt.score;
 
     //improving = current static eval - static eval two turns ago
     bool improving = (static_eval - (list_index > 1 ? globals[id].mstack[list_index-2].static_eval : 0)) > 0;
@@ -1236,7 +1315,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
     if (!in_check && !PvNode) {
         //Razoring
         if (static_eval < alpha - 426 - 252 * ply_depth * ply_depth) { //Use 600 instead
-            score = QSearch(id, QDEPTH, 0, side, hash_key, alpha - 1, alpha);
+            score = QSearch(id, QDEPTH, 0, list_index, side, hash_key, alpha - 1, alpha);
             if (score < alpha)
                 return score;
         }
@@ -1251,7 +1330,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
         //Null Move Pruning
         if (CanDoNullMove && ply_depth >= 3) {
             long null_move = EncodeNullMove(side);
-            new_key = MakeTTKey(hash_key, null_move);
+            new_key = MakeNullMoveKey(hash_key);
             globals[id].mstack[list_index].move = null_move; //Store null move in stack
             globals[id].mstack[list_index].static_eval = static_eval; //Store static eval in stack
             score = -SubSearch(id, ply_depth - 3, list_index+1, !side, new_key, false, -beta, -beta + 1);
@@ -1266,6 +1345,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
 
     int initial_alpha = alpha;
     char type, capture, promotion; int source, target, legal_moves = 0; long move; 
+    long best_move = 0;
     int futility_move_count = FutilityMoveCount(improving, ply_depth);
     int extensions = (in_check) ? 1 : 0;
 
@@ -1328,10 +1408,11 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
 
         if (score > alpha) {
             alpha = score;
+            best_move = move;
             HandlePVMove(id, ply, move);
 
             if (score >= beta) {
-                WriteToHashTable(hash_key, ply_depth, score, alpha, beta);
+                WriteToHashTable(hash_key, ply_depth, score, alpha, beta, move, list_index);
 
                 if (!IsCapture(capture)) {
                     globals[id].killer_moves[1][list_index] = globals[id].killer_moves[0][list_index];
@@ -1349,10 +1430,10 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
 
     // we don't have any legal moves to make in the current postion, then return checkmate or stalemate
     if (legal_moves == 0)  {
-        return (in_check) ? -MATE_VALUE + (globals[id].total_depth - ply_depth) : DRAW_VALUE;
+        return (in_check) ? -MATE_VALUE + list_index : DRAW_VALUE;
     }
 
-    WriteToHashTable(hash_key, ply_depth, alpha, initial_alpha, beta);
+    WriteToHashTable(hash_key, ply_depth, alpha, initial_alpha, beta, best_move, list_index);
 
     return alpha;
 }
@@ -1362,7 +1443,7 @@ static inline void RootSearch(char id, int ply_depth, char side, int alpha, int 
 
     int score = 0;
     char type, capture, promotion; int source, target; long move; U64 hash_key; 
-    U64 start_key = BuildTranspositionKey();
+    U64 start_key = BuildTranspositionKey(side);
     int list_index = 0;
     int legal_moves = 0;
     int sphere_source = GetSphereSource(id, side);
@@ -1465,6 +1546,8 @@ static inline SearchResult FindBestMove(char side) {
     int ply_depth = DEPTH;
 
     bool IsEndGame = Count(Occupancies[both]) <= 40;
+
+    NewSearchTranspositionTable();
 
     //Reset global values
     for (int id = 0; id < THREAD_COUNT; id++) {
@@ -1900,6 +1983,47 @@ void RunBench(int depth, long long time_limit_ms, int threads) {
            (double)total_completed / positions.size(), min_completed, max_completed, total_nodes, total_nps, total_time / 1000000.0);
 }
 
+// Checks that MakeTTKey always matches the key rebuilt from the board, over self-play games.
+void RunKeyTest() {
+    THREAD_COUNT = 1;
+    DEPTH = 2;
+    TIME_LIMIT = 600000000;
+    int checked = 0, failures = 0, captures = 0, promotions = 0, games = 0;
+
+    for (int game = 0; game < 2; game++) {
+        DEPTH = 2 + game;
+        init_variables();
+        init_bitboards((char *)START_POSITION);
+        games++;
+
+        while (TURN < MAX_TURNS) {
+            U64 before = BuildTranspositionKey(SIDE);
+            if (MakeNullMoveKey(before) != BuildTranspositionKey(!SIDE)) { failures++; printf("Null-move key mismatch at turn %d\n", TURN); }
+
+            ClearTimeNodeValues();
+            SearchResult result = FindBestMove(SIDE);
+            if (result.flag != FOUND_MOVE) break;
+
+            long move = result.final_move;
+            U64 incremental = MakeTTKey(before, move);
+            MakeRealMove({incremental, move});
+            U64 rebuilt = BuildTranspositionKey(SIDE);
+
+            checked++;
+            if (IsCapture(get_move_capture(move))) captures++;
+            if (get_move_promotion(move)) promotions++;
+            if (incremental != rebuilt) {
+                failures++;
+                printf("Key mismatch at turn %d: move %c%d-%d capture=%d promotion=%d\n", TURN, ascii_pieces[get_move_piece(move)],
+                       (int)get_move_source(move), (int)get_move_target(move), (int)get_move_capture(move), (int)get_move_promotion(move));
+            }
+        }
+    }
+
+    printf("Key test: %d games, %d moves (%d captures, %d promotions), %d mismatches -> %s\n",
+           games, checked, captures, promotions, failures, failures == 0 ? "PASS" : "FAIL");
+}
+
 void RunBenchCommand(int argc, char **argv) {
     if (argc >= 3) {
         string mode = argv[2];
@@ -2006,7 +2130,7 @@ extern "C"
         char promotion = type == T && IsPromotion(side, target);
         char capture = GetCapture(0, side, target);
         long move = encode_move(source, target, type, capture, promotion, side);
-        U64 move_key = MakeTTKey(BuildTranspositionKey(), move);
+        U64 move_key = MakeTTKey(BuildTranspositionKey(side), move);
         Turn turn = {move_key, move};
 
         MakeRealMove(turn);
@@ -2160,7 +2284,7 @@ extern "C"
     }
 
     DllExport void AddToTurnList(long move) {
-        U64 key = MakeTTKey(BuildTranspositionKey(), move);
+        U64 key = MakeTTKey(BuildTranspositionKey(get_move_side(move)), move);
         Turn turn = {key, move};
         AddToTurnList(turn);
     }
@@ -2207,6 +2331,7 @@ int main(int argc, char **argv) {
 
     if (argc >= 2 && string(argv[1]) == "bench") { RunBenchCommand(argc, argv); return 0; }
     if (argc >= 2 && string(argv[1]) == "benchgen") { GenerateBenchPositions(); return 0; }
+    if (argc >= 2 && string(argv[1]) == "keytest") { RunKeyTest(); return 0; }
 
     bool play_auto = true;
     bool restricted_testing = false;
