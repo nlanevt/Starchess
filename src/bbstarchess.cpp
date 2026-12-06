@@ -185,6 +185,8 @@ struct SearchResult {
     long pv_table[MAX_DEPTH][MAX_DEPTH]; // PV table [ply][ply]
     int total_depth = 0;
     bool IsEndGame = false;
+    Move root_moves[MAX_MOVE_COUNT_SIZE]; // Legal root moves, best first; kept between iterations
+    int root_count = -1; // -1 = not generated yet
 
     void CleanAndBuild(int id, bool EndGame) {
         for (int i = 0; i < 12; i++) bitboards[i] = Bitboards[i];
@@ -198,6 +200,7 @@ struct SearchResult {
         memset(pv_length, 0, sizeof(pv_length));
         total_depth = 0;
         IsEndGame = EndGame;
+        root_count = -1;
         search_result.Clear();
         search_result.thread_id = id;
     }
@@ -392,6 +395,19 @@ void print_move(long move) {
     int source = get_move_source(move);
     int target = get_move_target(move);
     printf("%c-%d-%d", ascii_pieces[type], source, target);
+}
+
+// Moves the given move (e.g. the table's best move) to the front, if it's in the list
+static inline void MoveToFront(MoveStack &stack, long move) {
+    if (move == 0) return;
+    for (int i = 1; i < stack.count; i++) {
+        if (stack.moves[i].encoding == move) {
+            Move found = stack.moves[i];
+            for (int j = i; j > 0; j--) stack.moves[j] = stack.moves[j - 1];
+            stack.moves[0] = found;
+            return;
+        }
+    }
 }
 
 static inline void HandlePVMove(char id, int ply, long move) {
@@ -1223,6 +1239,7 @@ static inline int QSearch(char id, int ply_depth, int list_index, int ply, char 
     if (static_eval > alpha) alpha = static_eval;
 
     GenerateCaptures(id, list_index, side);
+    MoveToFront(globals[id].qstack[list_index], tt.move);
     
     char type, capture, promotion; int source, target; long move; U64 new_key;
     int sphere_source = GetSphereSource(id, side);
@@ -1342,6 +1359,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
     }
 
     GenerateMoves(id, list_index, side);
+    MoveToFront(globals[id].mstack[list_index], tt.move);
 
     int initial_alpha = alpha;
     char type, capture, promotion; int source, target, legal_moves = 0; long move; 
@@ -1438,24 +1456,51 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
     return alpha;
 }
 
-static inline void RootSearch(char id, int ply_depth, char side, int alpha, int beta) {
+// Searches every root move once with the window (alpha, beta) and returns the best score.
+// A score <= the original alpha means a fail low, >= beta a fail high (aspiration windows).
+static inline int RootSearch(char id, int ply_depth, char side, int alpha, int beta) {
     globals[id].total_depth = ply_depth;
+    globals[id].search_result.search_depth = ply_depth;
 
     int score = 0;
     char type, capture, promotion; int source, target; long move; U64 hash_key; 
     U64 start_key = BuildTranspositionKey(side);
     int list_index = 0;
-    int legal_moves = 0;
     int sphere_source = GetSphereSource(id, side);
     bool in_check = is_block_attacked(id, sphere_source, !side);
     int static_eval = Evaluation(id, side, false);
+    Move *root_moves = globals[id].root_moves;
 
     globals[id].pv_length[0] = 0;
 
-    GenerateMoves(id, list_index, side); 
+    //Generate the legal root moves once per search; later iterations reuse them, best first
+    if (globals[id].root_count < 0) {
+        globals[id].root_count = 0;
+        GenerateMoves(id, list_index, side);
+        for (int i = 0; i < globals[id].mstack[list_index].count; i++) {
+            move = globals[id].mstack[list_index].moves[i].encoding;
+            source = get_move_source(move);
+            target = get_move_target(move);
+            type = get_move_piece(move);
+            capture = get_move_capture(move);
+            promotion = get_move_promotion(move);
 
-    for (int i = 0; i < globals[id].mstack[list_index].count; i++) {
-        move = globals[id].mstack[list_index].moves[i].encoding;
+            MakeKnownMove(id, side, type, capture, promotion, source, target);
+            if (!IsInCheck(id, side, type, target, sphere_source))
+                root_moves[globals[id].root_count++] = globals[id].mstack[list_index].moves[i];
+            ReverseMove(id, side, type, capture, promotion, source, target);
+        }
+        globals[id].mstack[list_index].Clear();
+    }
+
+    if (globals[id].root_count == 0) { // No legal moves
+        globals[id].search_result.flag = (in_check) ? CHECKMATE : STALEMATE;
+        return in_check ? -MATE_VALUE : DRAW_VALUE;
+    }
+
+    int best_index = -1;
+    for (int i = 0; i < globals[id].root_count; i++) {
+        move = root_moves[i].encoding;
         source = get_move_source(move);
         target = get_move_target(move);
         type = get_move_piece(move);
@@ -1463,11 +1508,6 @@ static inline void RootSearch(char id, int ply_depth, char side, int alpha, int 
         promotion = get_move_promotion(move);
 
         MakeKnownMove(id, side, type, capture, promotion, source, target);
-
-        if (IsInCheck(id, side, type, target, sphere_source)) {
-            ReverseMove(id, side, type, capture, promotion, source, target);
-            continue;
-        }
 
         hash_key = MakeTTKey(start_key, move);
         globals[id].mstack[list_index].move = move;
@@ -1480,10 +1520,9 @@ static inline void RootSearch(char id, int ply_depth, char side, int alpha, int 
 
         ReverseMove(id, side, type, capture, promotion, source, target);
 
-        legal_moves++;
-
         if (score > alpha) {
             alpha = score;
+            best_index = i;
 
             HandlePVMove(id, 0, move);
 
@@ -1491,30 +1530,35 @@ static inline void RootSearch(char id, int ply_depth, char side, int alpha, int 
             globals[id].search_result.final_score = score;
             globals[id].search_result.final_hash_key = hash_key;
             globals[id].search_result.flag = FOUND_MOVE;
+
+            if (score >= beta) break; // Fail high: the caller widens the window
         }
+    }
+
+    //Best move first for the next iteration (the others keep their order)
+    if (best_index > 0) {
+        Move best = root_moves[best_index];
+        for (int j = best_index; j > 0; j--) root_moves[j] = root_moves[j - 1];
+        root_moves[0] = best;
     }
 
     globals[id].mstack[list_index].Clear();
 
-    globals[id].search_result.search_depth = ply_depth; //May be better to have it here, but untested.
-
-    // Measurement only: the iteration counts as completed if no stop was raised while it ran.
-    // (Conservative: a stop raised by another thread just after this point also counts as a cut-off.)
-    if (!TIMEOUT_STOPPED && !ABORT_GAME) globals[id].search_result.completed_depth = ply_depth;
-
-    if (legal_moves == 0) // we don't have any legal moves to make in the current postion
-        globals[id].search_result.flag = (in_check) ? CHECKMATE : STALEMATE;
-    else if (IsDrawnGame({globals[id].search_result.final_hash_key, globals[id].search_result.final_move}))
+    if (IsDrawnGame({globals[id].search_result.final_hash_key, globals[id].search_result.final_move}))
         globals[id].search_result.flag = DRAW_GAME;
     else
         globals[id].search_result.flag = FOUND_MOVE;
-    
+
+    return alpha;
 }
 
+#define ASPIRATION_DEPTH 4  // Use aspiration windows from this depth on
+#define ASPIRATION_DELTA 30 // Initial half-width of the window
+
 static inline void Negamax(char id, int ply_depth, int initial_depth, char side) {
-    int alpha = -INF;
-    int beta = INF;
     int depth_counter = 0;
+    int previous_score = 0;
+    bool has_previous_score = false;
     
     for (int current_depth = initial_depth; current_depth <= ply_depth; current_depth++) {
         if (StopGame(id))
@@ -1530,9 +1574,36 @@ static inline void Negamax(char id, int ply_depth, int initial_depth, char side)
             }
             if (depth_counter >= THREAD_COUNT / 2) current_depth++;
         }
-        
 
-        RootSearch(id, current_depth, side, alpha, beta);
+        //Aspiration window around the previous score, widened after each fail low/high
+        int delta = ASPIRATION_DELTA;
+        int alpha = -INF, beta = INF;
+        if (has_previous_score && current_depth >= ASPIRATION_DEPTH && abs(previous_score) < MATE_BOUND) {
+            alpha = MaxValue(previous_score - delta, -INF);
+            beta = (previous_score + delta < INF) ? previous_score + delta : INF;
+        }
+
+        while (true) {
+            int score = RootSearch(id, current_depth, side, alpha, beta);
+            if (TIMEOUT_STOPPED || ABORT_GAME || globals[id].root_count == 0) break;
+
+            if (score <= alpha && alpha > -INF) {
+                beta = (alpha + beta) / 2;
+                alpha = MaxValue(score - delta, -INF);
+            }
+            else if (score >= beta && beta < INF) {
+                beta = (score + delta < INF) ? score + delta : INF;
+            }
+            else {
+                previous_score = score;
+                has_previous_score = true;
+                globals[id].search_result.completed_depth = current_depth;
+                break;
+            }
+            delta += delta / 2;
+        }
+
+        if (globals[id].root_count == 0) break; // Checkmate or stalemate
     }
 }
 
