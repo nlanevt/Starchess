@@ -157,8 +157,9 @@ struct SearchResult {
     int final_score = 0;
     char thread_id = 0;
     char flag = 0;
-    int search_depth = 0;
-    
+    int search_depth = 0;    // Deepest iteration started (may have been cut off by the timeout)
+    int completed_depth = 0; // Deepest iteration finished before the timeout (measurement only)
+
     void Clear() {
         final_move = 0;
         final_hash_key = 0;
@@ -166,6 +167,7 @@ struct SearchResult {
         thread_id = 0;
         flag = NO_MOVE;
         search_depth = 0;
+        completed_depth = 0;
     }
 };
 
@@ -1085,6 +1087,7 @@ bool ABORT_GAME = false;
 //Testing Variables - used for monitoring performance
 long long AVERAGE_SEARCH_TIME = 0; //Should get reset when the whole game ends. //GLOBAL
 long long MAX_SEARCH_TIME = 0; //GLOBAL
+int COMPLETED_DEPTH = 0; //Deepest iteration any thread finished in the last search (measurement only)
 
 //Returns true if the game needs to be stopped.
 inline bool StopGame(char id) {
@@ -1414,6 +1417,10 @@ static inline void RootSearch(char id, int ply_depth, char side, int alpha, int 
 
     globals[id].search_result.search_depth = ply_depth; //May be better to have it here, but untested.
 
+    // Measurement only: the iteration counts as completed if no stop was raised while it ran.
+    // (Conservative: a stop raised by another thread just after this point also counts as a cut-off.)
+    if (!TIMEOUT_STOPPED && !ABORT_GAME) globals[id].search_result.completed_depth = ply_depth;
+
     if (legal_moves == 0) // we don't have any legal moves to make in the current postion
         globals[id].search_result.flag = (in_check) ? CHECKMATE : STALEMATE;
     else if (IsDrawnGame({globals[id].search_result.final_hash_key, globals[id].search_result.final_move}))
@@ -1479,8 +1486,10 @@ static inline SearchResult FindBestMove(char side) {
     }
 
     //Get the best move in all the threads
+    COMPLETED_DEPTH = 0;
     for (int id = 0; id < THREAD_COUNT; id++) {
         NODES_SEARCHED += globals[id].nodes_searched;
+        if (globals[id].search_result.completed_depth > COMPLETED_DEPTH) COMPLETED_DEPTH = globals[id].search_result.completed_depth;
         if (globals[id].search_result.flag != NO_MOVE) {
             if (best_result.flag == NO_MOVE ||
                 globals[id].search_result.flag != FOUND_MOVE ||
@@ -1717,15 +1726,197 @@ void SelfPlay() {
             //Print out testing/logging info
             if (!log_only && !log_timed) printf(">> %s %s %d to %d\n", (SIDE) ? "BLACK" : "WHITE", asciiToString(type).c_str(), source, target);
 
-            printf("[%d|SrchD=%d|%s|Type=%c|Src=%d|Trg=%d|Cap=%c|Score=%d|Thd=%d|PceCnt=%d|Nodes=%ld|Time=%s]\n",
-                    TURN, search_result.search_depth, (side) ? "B" : "W", ascii_pieces[type], source, target, 
+            printf("[%d|SrchD=%d|DoneD=%d|%s|Type=%c|Src=%d|Trg=%d|Cap=%c|Score=%d|Thd=%d|PceCnt=%d|Nodes=%ld|Time=%s]\n",
+                    TURN, search_result.search_depth, COMPLETED_DEPTH, (side) ? "B" : "W", ascii_pieces[type], source, target, 
                     (IsCapture(capture)) ? ascii_pieces[capture] : 'X', search_result.final_score, search_result.thread_id, 
                     Count(Occupancies[both]), NODES_SEARCHED, GetTimeStampString(search_time).c_str());
 
             //Make the move just searched, if not a checkmate/stalemate
-            MakeRealMove({search_result.final_hash_key, search_result.final_move}); 
+            MakeRealMove({search_result.final_hash_key, search_result.final_move});
         }
     }
+}
+
+/**********************************\
+ ==================================
+
+            Benchmark
+
+ ==================================
+\**********************************/
+
+/*
+* Measures the search on a fixed set of positions, so runs can be compared before and after a change.
+*
+*   ./bin/starchess-release bench                     default suite (fixed depth, then fixed time with 1 and 8 threads)
+*   ./bin/starchess-release bench depth <d> [threads] search every position to depth d (no time limit)
+*   ./bin/starchess-release bench time <ms> [threads] search every position for ms milliseconds
+*   ./bin/starchess-release benchgen                  rebuild bench/positions.txt (only when the start position changes)
+*
+* Fixed depth with 1 thread is deterministic: the same build gives the same nodes and moves every run.
+* Fixed time shows what the game gets (4 s on 8 threads), but varies a little between runs.
+*/
+
+#define BENCH_FILE "bench/positions.txt"
+#define BENCH_DEFAULT_DEPTH 6
+#define BENCH_DEFAULT_TIME_MS 4000
+
+// Writes the current board in the same format init_bitboards reads (343 squares, then " w" or " b").
+string GetFen() {
+    string fen;
+    for (int block = 0; block < 343; block++) {
+        char square = '0';
+        for (int piece = T; piece <= s; piece++) {
+            if (GetBit(Bitboards[piece], block)) { square = ascii_pieces[piece]; break; }
+        }
+        fen += square;
+    }
+    fen += (SIDE == white) ? " w" : " b";
+    return fen;
+}
+
+struct BenchPosition {
+    string name;
+    string fen;
+};
+
+vector<BenchPosition> ReadBenchPositions() {
+    vector<BenchPosition> positions;
+    FILE *file = fopen(BENCH_FILE, "r");
+    if (!file) return positions;
+
+    char line[1024];
+    while (fgets(line, sizeof(line), file)) {
+        string text(line);
+        while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+        if (text.empty() || text[0] == '#') continue;
+
+        size_t bar = text.find('|');
+        if (bar == string::npos || text.size() - bar - 1 != 345) continue; // 343 squares + " w"
+        positions.push_back({text.substr(0, bar), text.substr(bar + 1)});
+    }
+    fclose(file);
+    return positions;
+}
+
+// Plays deterministic self-play games (1 thread, fixed depth) and saves positions from each phase:
+// the opening and middlegame by turn number from the first game, and endgame positions by piece count
+// from whichever games get there first.
+void GenerateBenchPositions() {
+    const int sample_turns[] = {0, 4, 10, 20, 35, 50, 70, 90, 120, 150};
+    const int sample_count = sizeof(sample_turns) / sizeof(sample_turns[0]);
+    const int piece_targets[] = {40, 25, 15};
+    const int target_count = sizeof(piece_targets) / sizeof(piece_targets[0]);
+    const int game_depths[] = {4, 3}; // Depths 5, 2 and 6 were tried too; their games ended before 40 pieces
+    const int game_count = sizeof(game_depths) / sizeof(game_depths[0]);
+
+    THREAD_COUNT = 1;
+    TIME_LIMIT = 600000000; // 10 minutes: never reached at these depths
+
+    FILE *file = fopen(BENCH_FILE, "w");
+    if (!file) { printf("Could not write %s (run from the repo root)\n", BENCH_FILE); return; }
+    fprintf(file, "# Starchess benchmark positions: name|fen\n");
+    fprintf(file, "# From deterministic self-play games (1 thread, fixed depth). Regenerate only if the start position changes.\n");
+
+    int saved = 0, next_sample = 0, next_target = 0;
+    for (int game = 0; game < game_count && next_target < target_count; game++) {
+        DEPTH = game_depths[game];
+        init_variables();
+        init_bitboards((char *)START_POSITION);
+
+        while (TURN < MAX_TURNS) {
+            int pieces = Count(Occupancies[both]);
+            if (game == 0 && next_sample < sample_count && TURN == sample_turns[next_sample]) {
+                fprintf(file, "turn%03d-%dpcs|%s\n", TURN, pieces, GetFen().c_str());
+                printf("Saved game %d turn %d (%d pieces)\n", game + 1, TURN, pieces);
+                next_sample++; saved++;
+            }
+            if (next_target < target_count && pieces <= piece_targets[next_target]) {
+                fprintf(file, "end%02d-%dpcs|%s\n", piece_targets[next_target], pieces, GetFen().c_str());
+                printf("Saved game %d turn %d (%d pieces)\n", game + 1, TURN, pieces);
+                next_target++; saved++;
+                if (next_target >= target_count) break;
+            }
+
+            ClearTimeNodeValues();
+            SearchResult result = FindBestMove(SIDE);
+            if (result.flag != FOUND_MOVE) break;
+            MakeRealMove({result.final_hash_key, result.final_move});
+        }
+        printf("Game %d (depth %d) ended at turn %d with %d pieces\n", game + 1, DEPTH, TURN, Count(Occupancies[both]));
+    }
+
+    fclose(file);
+    printf("Wrote %d positions to %s\n", saved, BENCH_FILE);
+}
+
+// Searches every bench position once with the given settings and prints one line per position.
+void RunBench(int depth, long long time_limit_ms, int threads) {
+    vector<BenchPosition> positions = ReadBenchPositions();
+    if (positions.empty()) { printf("No positions in %s (run from the repo root, or run benchgen)\n", BENCH_FILE); return; }
+
+    DEPTH = depth;
+    THREAD_COUNT = threads;
+    TIME_LIMIT = time_limit_ms * 1000;
+
+    if (time_limit_ms >= 600000) printf("\n== Bench: depth %d, %d thread(s), no time limit ==\n", depth, threads);
+    else printf("\n== Bench: %lld ms, %d thread(s), max depth %d ==\n", time_limit_ms, threads, depth);
+    printf("%-16s %4s %8s %8s %12s %10s %9s  %-14s %6s\n", "position", "pcs", "started", "complete", "nodes", "nodes/s", "time", "move", "score");
+
+    long long total_nodes = 0, total_time = 0;
+    int total_completed = 0, min_completed = 1000, max_completed = 0;
+
+    for (const BenchPosition &position : positions) {
+        init_variables();
+        init_bitboards((char *)position.fen.c_str());
+        ClearTimeNodeValues();
+
+        SearchResult result = FindBestMove(SIDE);
+        long long elapsed = GetTimePassed();
+
+        long move = result.final_move;
+        char type = get_move_piece(move);
+        char capture = get_move_capture(move);
+        char move_text[32];
+        if (result.flag == FOUND_MOVE)
+            snprintf(move_text, sizeof(move_text), "%c%d-%d%s%c", ascii_pieces[type], (int)get_move_source(move), (int)get_move_target(move),
+                     IsCapture(capture) ? "x" : "", IsCapture(capture) ? ascii_pieces[capture] : ' ');
+        else
+            snprintf(move_text, sizeof(move_text), "flag=%d", result.flag);
+
+        long long nps = (elapsed > 0) ? (long long)NODES_SEARCHED * 1000000 / elapsed : 0;
+        printf("%-16s %4d %8d %8d %12ld %10lld %8.2fs  %-14s %6d\n", position.name.c_str(), Count(Occupancies[both]),
+               result.search_depth, COMPLETED_DEPTH, NODES_SEARCHED, nps, elapsed / 1000000.0, move_text, result.final_score);
+
+        total_nodes += NODES_SEARCHED;
+        total_time += elapsed;
+        total_completed += COMPLETED_DEPTH;
+        if (COMPLETED_DEPTH < min_completed) min_completed = COMPLETED_DEPTH;
+        if (COMPLETED_DEPTH > max_completed) max_completed = COMPLETED_DEPTH;
+    }
+
+    long long total_nps = (total_time > 0) ? total_nodes * 1000000 / total_time : 0;
+    printf("TOTAL: completed depth avg %.1f (min %d, max %d) | nodes %lld | nodes/s %lld | time %.2fs\n",
+           (double)total_completed / positions.size(), min_completed, max_completed, total_nodes, total_nps, total_time / 1000000.0);
+}
+
+void RunBenchCommand(int argc, char **argv) {
+    if (argc >= 3) {
+        string mode = argv[2];
+        int value = (argc >= 4) ? atoi(argv[3]) : 0;
+        int threads = (argc >= 5) ? atoi(argv[4]) : 1;
+        if (threads < 1) threads = 1;
+        if (threads > MAX_THREADS) threads = MAX_THREADS;
+
+        if (mode == "depth" && value >= 1 && value <= MAX_DEPTH) { RunBench(value, 600000, threads); return; }
+        if (mode == "time" && value > 0) { RunBench(MAX_DEPTH, value, threads); return; }
+        printf("Usage: bench [depth <1-%d> [threads] | time <ms> [threads]]\n", MAX_DEPTH);
+        return;
+    }
+
+    RunBench(BENCH_DEFAULT_DEPTH, 600000, 1);
+    RunBench(MAX_DEPTH, BENCH_DEFAULT_TIME_MS, 1);
+    RunBench(MAX_DEPTH, BENCH_DEFAULT_TIME_MS, MAX_THREADS);
 }
 
 /**********************************\
@@ -2012,7 +2203,10 @@ extern "C"
 * Y  Implement multi-thread searching during player's turn
 * Y Iterative Deepening
 */
-int main() {
+int main(int argc, char **argv) {
+
+    if (argc >= 2 && string(argv[1]) == "bench") { RunBenchCommand(argc, argv); return 0; }
+    if (argc >= 2 && string(argv[1]) == "benchgen") { GenerateBenchPositions(); return 0; }
 
     bool play_auto = true;
     bool restricted_testing = false;
