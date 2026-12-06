@@ -158,8 +158,8 @@ struct SearchResult {
     int final_score = 0;
     char thread_id = 0;
     char flag = 0;
-    int search_depth = 0;    // Deepest iteration started (may have been cut off by the timeout)
-    int completed_depth = 0; // Deepest iteration finished before the timeout (measurement only)
+    int search_depth = 0;    // Deepest iteration started
+    int completed_depth = 0; // Deepest iteration finished
 
     void Clear() {
         final_move = 0;
@@ -185,7 +185,8 @@ struct SearchResult {
     long pv_table[MAX_DEPTH][MAX_DEPTH]; // PV table [ply][ply]
     int total_depth = 0;
     bool IsEndGame = false;
-    Move root_moves[MAX_MOVE_COUNT_SIZE]; // Legal root moves, best first; kept between iterations
+    SearchResult completed_result; // Last completed iteration
+    Move root_moves[MAX_MOVE_COUNT_SIZE]; // Legal root moves, best first
     int root_count = -1; // -1 = not generated yet
 
     void CleanAndBuild(int id, bool EndGame) {
@@ -202,6 +203,7 @@ struct SearchResult {
         IsEndGame = EndGame;
         root_count = -1;
         search_result.Clear();
+        completed_result.Clear();
         search_result.thread_id = id;
     }
 };
@@ -397,7 +399,7 @@ void print_move(long move) {
     printf("%c-%d-%d", ascii_pieces[type], source, target);
 }
 
-// Moves the given move (e.g. the table's best move) to the front, if it's in the list
+// Moves the given move to the front, if present
 static inline void MoveToFront(MoveStack &stack, long move) {
     if (move == 0) return;
     for (int i = 1; i < stack.count; i++) {
@@ -433,7 +435,7 @@ static inline void HandlePVMove(char id, int ply, long move) {
 \**********************************/
 enum {HASH_ALPHA, HASH_BETA, HASH_EXACT};
 
-// Modelled on Stockfish's tt.cpp: 4-entry clusters, lockless (key ^ data) entries, generation aging.
+// 4-entry clusters, lockless (key ^ data) entries, generation aging
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -458,8 +460,8 @@ struct alignas(64) TTCluster {
 };
 
 static TTCluster TransTable[TT_CLUSTER_COUNT];
-extern bool TIMEOUT_STOPPED;
-extern bool ABORT_GAME;
+extern atomic<bool> TIMEOUT_STOPPED;
+extern atomic<bool> ABORT_GAME;
 static uint8_t TT_GENERATION = 0;
 
 struct TTData {
@@ -576,7 +578,7 @@ static inline TTData ProbeTT(U64 key, int ply) {
 }
 
 static inline void WriteToHashTable(U64 hash_key, int ply_depth, int score, int alpha, int beta, long move, int ply) {
-    if (TIMEOUT_STOPPED || ABORT_GAME) return; // Stopped searches give unreliable scores
+    if (TIMEOUT_STOPPED || ABORT_GAME) return; // Stopped searches are unreliable
 
     char flag;
     if (score >= beta) { score = beta; flag = HASH_BETA; }
@@ -1179,13 +1181,13 @@ static inline void GenerateCaptures(char id, int list_index, char side) {
 long long TIME_LIMIT = MAX_TIME_LIMIT;
 
 long NODES_SEARCHED = 0; //GLOBAL
-bool TIMEOUT_STOPPED = false; //GLOBAL
-bool ABORT_GAME = false;
+atomic<bool> TIMEOUT_STOPPED{false}; //GLOBAL
+atomic<bool> ABORT_GAME{false};
 
 //Testing Variables - used for monitoring performance
 long long AVERAGE_SEARCH_TIME = 0; //Should get reset when the whole game ends. //GLOBAL
 long long MAX_SEARCH_TIME = 0; //GLOBAL
-int COMPLETED_DEPTH = 0; //Deepest iteration any thread finished in the last search (measurement only)
+int COMPLETED_DEPTH = 0; //DoneD of the last search
 
 //Returns true if the game needs to be stopped.
 inline bool StopGame(char id) {
@@ -1456,8 +1458,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
     return alpha;
 }
 
-// Searches every root move once with the window (alpha, beta) and returns the best score.
-// A score <= the original alpha means a fail low, >= beta a fail high (aspiration windows).
+// Searches the root moves in (alpha, beta) and returns the best score
 static inline int RootSearch(char id, int ply_depth, char side, int alpha, int beta) {
     globals[id].total_depth = ply_depth;
     globals[id].search_result.search_depth = ply_depth;
@@ -1473,7 +1474,7 @@ static inline int RootSearch(char id, int ply_depth, char side, int alpha, int b
 
     globals[id].pv_length[0] = 0;
 
-    //Generate the legal root moves once per search; later iterations reuse them, best first
+    //Root moves are generated once per search
     if (globals[id].root_count < 0) {
         globals[id].root_count = 0;
         GenerateMoves(id, list_index, side);
@@ -1555,28 +1556,26 @@ static inline int RootSearch(char id, int ply_depth, char side, int alpha, int b
 #define ASPIRATION_DEPTH 4  // Use aspiration windows from this depth on
 #define ASPIRATION_DELTA 30 // Initial half-width of the window
 
-static inline void Negamax(char id, int ply_depth, int initial_depth, char side) {
-    int depth_counter = 0;
+// All threads deepen from depth 1 and share the table; helpers skip depths to spread out
+static const int SkipSize[]  = { 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4 };
+static const int SkipPhase[] = { 0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6, 7 };
+
+static inline void Negamax(char id, int ply_depth, char side) {
     int previous_score = 0;
     bool has_previous_score = false;
     
-    for (int current_depth = initial_depth; current_depth <= ply_depth; current_depth++) {
+    for (int current_depth = 1; current_depth <= ply_depth; current_depth++) {
         if (StopGame(id))
             break;
 
-        //If a thread is about to run depth=d, first check what others are doing, and if half (or more) of the threads are running at depths >= d, 
-        //then skip depth=d (rule is iterative, continue until a suitable depth is found to work on). 
-        //it's a synchronized way of saying that we want (approx.) half threads on some depth d, and half on some depth d+1
-        if (current_depth > initial_depth && current_depth < ply_depth-1) {
-            depth_counter = 0;
-            for (int i = 0; i < THREAD_COUNT; i++) {
-                if (i != id && current_depth >= globals[id].total_depth) depth_counter++;
-            }
-            if (depth_counter >= THREAD_COUNT / 2) current_depth++;
+        if (id > 0 && current_depth > 1 && current_depth < ply_depth) {
+            int i = (id - 1) % 20;
+            if (((current_depth + TURN + SkipPhase[i]) / SkipSize[i]) % 2) continue;
         }
 
-        //Aspiration window around the previous score, widened after each fail low/high
+        //Aspiration window; full window after 3 fails
         int delta = ASPIRATION_DELTA;
+        int fails = 0;
         int alpha = -INF, beta = INF;
         if (has_previous_score && current_depth >= ASPIRATION_DEPTH && abs(previous_score) < MATE_BOUND) {
             alpha = MaxValue(previous_score - delta, -INF);
@@ -1598,9 +1597,12 @@ static inline void Negamax(char id, int ply_depth, int initial_depth, char side)
                 previous_score = score;
                 has_previous_score = true;
                 globals[id].search_result.completed_depth = current_depth;
+                globals[id].completed_result = globals[id].search_result;
                 break;
             }
+
             delta += delta / 2;
+            if (++fails >= 3) { alpha = -INF; beta = INF; }
         }
 
         if (globals[id].root_count == 0) break; // Checkmate or stalemate
@@ -1626,12 +1628,10 @@ static inline SearchResult FindBestMove(char side) {
     }
 
     //Generate Threads
-    int initial_depth = 1;
     for (int id = 0; id < THREAD_COUNT; id++) {
-        threads.emplace_back([id, ply_depth, initial_depth, side]{
-            Negamax(id, ply_depth, initial_depth, side);
+        threads.emplace_back([id, ply_depth, side]{
+            Negamax(id, ply_depth, side);
         });
-        initial_depth++;
     }
 
 
@@ -1639,20 +1639,33 @@ static inline SearchResult FindBestMove(char side) {
         threads[id].join();
     }
 
-    //Get the best move in all the threads
-    COMPLETED_DEPTH = 0;
+    //Checkmate or stalemate
+    if (globals[0].root_count == 0) {
+        for (int id = 0; id < THREAD_COUNT; id++) NODES_SEARCHED += globals[id].nodes_searched;
+        COMPLETED_DEPTH = 0;
+        return globals[0].search_result;
+    }
+
+    //Deepest completed iteration wins; higher score breaks ties
+    int best_id = -1, started_depth = 0;
     for (int id = 0; id < THREAD_COUNT; id++) {
         NODES_SEARCHED += globals[id].nodes_searched;
-        if (globals[id].search_result.completed_depth > COMPLETED_DEPTH) COMPLETED_DEPTH = globals[id].search_result.completed_depth;
-        if (globals[id].search_result.flag != NO_MOVE) {
-            if (best_result.flag == NO_MOVE ||
-                globals[id].search_result.flag != FOUND_MOVE ||
-                globals[id].search_result.search_depth >= best_result.search_depth) {
-                best_result = globals[id].search_result;
-            }
+        if (globals[id].search_result.search_depth > started_depth) started_depth = globals[id].search_result.search_depth;
+
+        const SearchResult &result = globals[id].completed_result;
+        if (result.flag == NO_MOVE) continue;
+        if (best_id < 0 || result.completed_depth > best_result.completed_depth ||
+            (result.completed_depth == best_result.completed_depth && result.final_score > best_result.final_score)) {
+            best_result = result;
+            best_id = id;
         }
     }
 
+    //No iteration completed: use the partial result
+    if (best_id < 0) best_result = globals[0].search_result;
+
+    best_result.search_depth = started_depth; //SrchD
+    COMPLETED_DEPTH = best_result.completed_depth;
     return best_result;
 }
 
@@ -1915,7 +1928,7 @@ void SelfPlay() {
 #define BENCH_DEFAULT_DEPTH 6
 #define BENCH_DEFAULT_TIME_MS 4000
 
-// Writes the current board in the same format init_bitboards reads (343 squares, then " w" or " b").
+// Writes the board as a FEN (343 squares, then " w" or " b")
 string GetFen() {
     string fen;
     for (int block = 0; block < 343; block++) {
@@ -1953,15 +1966,14 @@ vector<BenchPosition> ReadBenchPositions() {
     return positions;
 }
 
-// Plays deterministic self-play games (1 thread, fixed depth) and saves positions from each phase:
-// the opening and middlegame by turn number from the first game, and endgame positions by piece count
+// Plays fixed-depth self-play games and saves positions from each phase
 // from whichever games get there first.
 void GenerateBenchPositions() {
     const int sample_turns[] = {0, 4, 10, 20, 35, 50, 70, 90, 120, 150};
     const int sample_count = sizeof(sample_turns) / sizeof(sample_turns[0]);
     const int piece_targets[] = {40, 25, 15};
     const int target_count = sizeof(piece_targets) / sizeof(piece_targets[0]);
-    const int game_depths[] = {4, 3}; // Depths 5, 2 and 6 were tried too; their games ended before 40 pieces
+    const int game_depths[] = {4, 3};
     const int game_count = sizeof(game_depths) / sizeof(game_depths[0]);
 
     THREAD_COUNT = 1;
@@ -2004,7 +2016,7 @@ void GenerateBenchPositions() {
     printf("Wrote %d positions to %s\n", saved, BENCH_FILE);
 }
 
-// Searches every bench position once with the given settings and prints one line per position.
+// Searches each bench position and prints one line per position
 void RunBench(int depth, long long time_limit_ms, int threads) {
     vector<BenchPosition> positions = ReadBenchPositions();
     if (positions.empty()) { printf("No positions in %s (run from the repo root, or run benchgen)\n", BENCH_FILE); return; }
@@ -2054,7 +2066,7 @@ void RunBench(int depth, long long time_limit_ms, int threads) {
            (double)total_completed / positions.size(), min_completed, max_completed, total_nodes, total_nps, total_time / 1000000.0);
 }
 
-// Checks that MakeTTKey always matches the key rebuilt from the board, over self-play games.
+// Checks incremental keys against keys rebuilt from the board
 void RunKeyTest() {
     THREAD_COUNT = 1;
     DEPTH = 2;
