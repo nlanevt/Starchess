@@ -1017,7 +1017,7 @@ bool IsDrawnGame(Turn turn) {
     return false;
 }
 
-static inline void GenerateMoves(char id, int list_index, char side) {
+static inline void GenerateMoves(char id, int list_index, char side, MoveStack &stack) {
     int source, target, score;
     char capture;
     Int343 piece_set; Int343 moves;
@@ -1031,7 +1031,7 @@ static inline void GenerateMoves(char id, int list_index, char side) {
             capture = GetCapture(id, side, target);
             move = encode_move(source, target, T, capture, IsPromotion(side, target), side);
             score = ScoreMove(id, list_index, move, side, T, capture, IsPromotion(side, target), target);
-            globals[id].mstack[list_index].Add({move, score});
+            stack.Add({move, score});
         }
     }
 
@@ -1043,7 +1043,7 @@ static inline void GenerateMoves(char id, int list_index, char side) {
             capture = GetCapture(id, side, target);
             move = encode_move(source, target, D, capture, 0, side);
             score = ScoreMove(id, list_index, move, side, D, capture, 0, target);
-            globals[id].mstack[list_index].Add({move, score});
+            stack.Add({move, score});
         }
     }
 
@@ -1056,7 +1056,7 @@ static inline void GenerateMoves(char id, int list_index, char side) {
             capture = GetCapture(id, side, target);
             move = encode_move(source, target, O, capture, 0, side);
             score = ScoreMove(id, list_index, move, side, O, capture, 0, target);
-            globals[id].mstack[list_index].Add({move, score});
+            stack.Add({move, score});
         }
     }
 
@@ -1069,7 +1069,7 @@ static inline void GenerateMoves(char id, int list_index, char side) {
             capture = GetCapture(id, side, target);
             move = encode_move(source, target, C, capture, 0, side);
             score = ScoreMove(id, list_index, move, side, C, capture, 0, target);
-            globals[id].mstack[list_index].Add({move, score});
+            stack.Add({move, score});
         }
     }
 
@@ -1082,7 +1082,7 @@ static inline void GenerateMoves(char id, int list_index, char side) {
             capture = GetCapture(id, side, target);
             move = encode_move(source, target, I, capture, 0, side);
             score = ScoreMove(id, list_index, move, side, I, capture, 0, target);
-            globals[id].mstack[list_index].Add({move, score});
+            stack.Add({move, score});
         }
     }
 
@@ -1093,7 +1093,7 @@ static inline void GenerateMoves(char id, int list_index, char side) {
         capture = GetCapture(id, side, target);
         move = encode_move(source, target, S, capture, 0, side);
         score = ScoreMove(id, list_index, move, side, S, capture, 0, target);
-        globals[id].mstack[list_index].Add({move, score});
+        stack.Add({move, score});
     }
 }
 
@@ -1211,6 +1211,46 @@ void ClearTimeNodeValues() {
 
 #define FutilityMoveCount(improving, depth) (improving ? (9 + depth * depth) : (9 + depth * depth) / 2)
 
+#define QCHECK_PLIES 2 // Quiescence plies that answer check with all moves
+
+static inline int QSearch(char id, int ply_depth, int list_index, int ply, char side, U64 hash_key, int alpha, int beta);
+
+static inline int QSearchEvasions(char id, int ply_depth, int list_index, int ply, char side, U64 hash_key, int alpha, int beta, long tt_move) {
+    MoveStack &stack = globals[id].qstack[list_index];
+    GenerateMoves(id, (ply < DEPTH) ? ply : DEPTH - 1, side, stack);
+    MoveToFront(stack, tt_move);
+
+    int sphere_source = GetSphereSource(id, side);
+    int initial_alpha = alpha, legal_moves = 0;
+    long best_move = 0;
+    for (int i = 0; i < stack.count; i++) {
+        long move = stack.moves[i].encoding;
+        char type = get_move_piece(move), capture = get_move_capture(move), promotion = get_move_promotion(move);
+        int source = get_move_source(move), target = get_move_target(move);
+
+        MakeKnownMove(id, side, type, capture, promotion, source, target);
+        if (IsInCheck(id, side, type, target, sphere_source)) {
+            ReverseMove(id, side, type, capture, promotion, source, target);
+            continue;
+        }
+        int score = -QSearch(id, ply_depth-1, list_index+1, ply+1, !side, MakeTTKey(hash_key, move), -beta, -alpha);
+        ReverseMove(id, side, type, capture, promotion, source, target);
+        legal_moves++;
+
+        if (score >= beta) {
+            WriteToHashTable(hash_key, 0, score, alpha, beta, move, ply);
+            stack.Clear();
+            return beta;
+        }
+        if (score > alpha) { alpha = score; best_move = move; }
+    }
+    stack.Clear();
+
+    if (legal_moves == 0) return -MATE_VALUE + ply; //Checkmate
+    WriteToHashTable(hash_key, 0, alpha, initial_alpha, beta, best_move, ply);
+    return alpha;
+}
+
 static inline int QSearch(char id, int ply_depth, int list_index, int ply, char side, U64 hash_key, int alpha, int beta) {
     if (ABORT_GAME) return 0;
 
@@ -1225,6 +1265,10 @@ static inline int QSearch(char id, int ply_depth, int list_index, int ply, char 
     }
 
     globals[id].nodes_searched++;
+
+    //In check: no standing pat
+    if (list_index < QCHECK_PLIES && IsInCheck(id, side, S, GetSphereSource(id, side), 0))
+        return QSearchEvasions(id, ply_depth, list_index, ply, side, hash_key, alpha, beta, tt.move);
 
     int static_eval = Evaluation(id, side, true);
 
@@ -1260,6 +1304,7 @@ static inline int QSearch(char id, int ply_depth, int list_index, int ply, char 
         if (promotion == 0) {
             if (legal_moves > 9) continue; //standard is currently 6
             if (static_eval + material_score[capture] <= alpha) continue; //if static evaluation + material value is too low, then prune
+            if (material_score[type] > material_score[capture] && See(id, side, type, capture, source, target) < 0) continue; //Losing capture
         }
 
         MakeKnownMove(id, side, type, capture, promotion, source, target);
@@ -1360,7 +1405,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
         }
     }
 
-    GenerateMoves(id, list_index, side);
+    GenerateMoves(id, list_index, side, globals[id].mstack[list_index]);
     MoveToFront(globals[id].mstack[list_index], tt.move);
 
     int initial_alpha = alpha;
@@ -1477,7 +1522,7 @@ static inline int RootSearch(char id, int ply_depth, char side, int alpha, int b
     //Root moves are generated once per search
     if (globals[id].root_count < 0) {
         globals[id].root_count = 0;
-        GenerateMoves(id, list_index, side);
+        GenerateMoves(id, list_index, side, globals[id].mstack[list_index]);
         for (int i = 0; i < globals[id].mstack[list_index].count; i++) {
             move = globals[id].mstack[list_index].moves[i].encoding;
             source = get_move_source(move);
@@ -1918,6 +1963,7 @@ void SelfPlay() {
 *   ./bin/starchess-release bench                     default suite (fixed depth, then fixed time with 1 and 8 threads)
 *   ./bin/starchess-release bench depth <d> [threads] search every position to depth d (no time limit)
 *   ./bin/starchess-release bench time <ms> [threads] search every position for ms milliseconds
+*   add a .txt path as the last argument to use another file, e.g. bench time 4000 8 bench/tactical.txt
 *   ./bin/starchess-release benchgen                  rebuild bench/positions.txt (only when the start position changes)
 *
 * Fixed depth with 1 thread is deterministic: the same build gives the same nodes and moves every run.
@@ -1925,6 +1971,7 @@ void SelfPlay() {
 */
 
 #define BENCH_FILE "bench/positions.txt"
+string bench_file = BENCH_FILE;
 #define BENCH_DEFAULT_DEPTH 6
 #define BENCH_DEFAULT_TIME_MS 4000
 
@@ -1949,7 +1996,7 @@ struct BenchPosition {
 
 vector<BenchPosition> ReadBenchPositions() {
     vector<BenchPosition> positions;
-    FILE *file = fopen(BENCH_FILE, "r");
+    FILE *file = fopen(bench_file.c_str(), "r");
     if (!file) return positions;
 
     char line[1024];
@@ -2019,7 +2066,7 @@ void GenerateBenchPositions() {
 // Searches each bench position and prints one line per position
 void RunBench(int depth, long long time_limit_ms, int threads) {
     vector<BenchPosition> positions = ReadBenchPositions();
-    if (positions.empty()) { printf("No positions in %s (run from the repo root, or run benchgen)\n", BENCH_FILE); return; }
+    if (positions.empty()) { printf("No positions in %s (run from the repo root, or run benchgen)\n", bench_file.c_str()); return; }
 
     DEPTH = depth;
     THREAD_COUNT = threads;
@@ -2107,7 +2154,42 @@ void RunKeyTest() {
            games, checked, captures, promotions, failures, failures == 0 ? "PASS" : "FAIL");
 }
 
+// Plays one move for tools/match.py: move <ms> <threads> <fen> <w|b> [history file of earlier FENs]
+// Prints "RESULT <flag> <score> <completed depth> <new fen>"
+void RunMoveCommand(int argc, char **argv) {
+    if (argc < 6) { printf("Usage: move <ms> <threads> <fen> <w|b>\n"); return; }
+    string fen = string(argv[4]) + " " + argv[5];
+    THREAD_COUNT = MaxValue(atoi(argv[3]), 1);
+    if (THREAD_COUNT > MAX_THREADS) THREAD_COUNT = MAX_THREADS;
+    TIME_LIMIT = atoll(argv[2]) * 1000;
+    DEPTH = MAX_DEPTH;
+
+    init_variables();
+    if (argc >= 7) {
+        FILE *file = fopen(argv[6], "r");
+        char line[1024];
+        while (file && fgets(line, sizeof(line), file)) {
+            string text(line);
+            while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+            if (text.size() != 345) continue;
+            init_bitboards((char *)text.c_str());
+            AddToTurnList({BuildTranspositionKey(SIDE), 0});
+        }
+        if (file) fclose(file);
+    }
+    init_bitboards((char *)fen.c_str());
+    ClearTimeNodeValues();
+    SearchResult result = FindBestMove(SIDE);
+    if (result.flag == FOUND_MOVE) MakeRealMove({result.final_hash_key, result.final_move});
+    printf("RESULT %d %d %d %s\n", result.flag, result.final_score, COMPLETED_DEPTH, GetFen().c_str());
+}
+
 void RunBenchCommand(int argc, char **argv) {
+    //Optional position file
+    if (argc >= 3 && string(argv[argc - 1]).find(".txt") != string::npos) {
+        bench_file = argv[argc - 1];
+        argc--;
+    }
     if (argc >= 3) {
         string mode = argv[2];
         int value = (argc >= 4) ? atoi(argv[3]) : 0;
@@ -2415,6 +2497,7 @@ int main(int argc, char **argv) {
     if (argc >= 2 && string(argv[1]) == "bench") { RunBenchCommand(argc, argv); return 0; }
     if (argc >= 2 && string(argv[1]) == "benchgen") { GenerateBenchPositions(); return 0; }
     if (argc >= 2 && string(argv[1]) == "keytest") { RunKeyTest(); return 0; }
+    if (argc >= 2 && string(argv[1]) == "move") { RunMoveCommand(argc, argv); return 0; }
 
     bool play_auto = true;
     bool restricted_testing = false;
