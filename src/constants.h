@@ -640,6 +640,8 @@ char octa_directions[343][12];
 char cube_directions[343][6];
 Int343 octa_edge_masks[343];
 Int343 cube_edge_masks[343];
+Int343 octa_lines[343]; //All octa rays from a block, ignoring blockers
+Int343 cube_lines[343]; //All cube rays from a block, ignoring blockers
 Int343 tetra_isolation_masks[49];
 
 
@@ -949,6 +951,8 @@ void init_rays_directions_edges() {
     for (int block = 0; block < 343; block++) {
         for (int dir = 0; dir < 18; dir++) {
             RAYS[block][dir] = build_ray(block, dir);
+            if (dir < 6) cube_lines[block] |= RAYS[block][dir];
+            else octa_lines[block] |= RAYS[block][dir];
         }
 
         build_directions_and_edge_mask(block);

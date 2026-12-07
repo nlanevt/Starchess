@@ -357,18 +357,20 @@ static inline int GetCapture(char id, char side, int target) {
 
 //side = the attacking side
 inline bool is_block_attacked(char id, int block, char side) {
-    Int343 octa_moves = GetOctaMoves(id, block);
-    Int343 check = octa_moves & ((side == white) ? globals[id].bitboards[O] : globals[id].bitboards[o]);
-    if (IsSet(check)) return true;
+    //Sliders: only build rays when an enemy slider is on one of the block's lines
+    Int343 attackers = (side == white) ? (globals[id].bitboards[O] | globals[id].bitboards[I]) : (globals[id].bitboards[o] | globals[id].bitboards[i]);
+    Int343 check = octa_lines[block] & attackers;
+    if (IsSet(check)) {
+        check = GetOctaMoves(id, block) & attackers;
+        if (IsSet(check)) return true;
+    }
 
-    // attacked by Cube
-    Int343 cube_moves = GetCubeMoves(id, block);
-    check = cube_moves & ((side == white) ? globals[id].bitboards[C] : globals[id].bitboards[c]);
-    if (IsSet(check)) return true;
-
-    // attacked by Icosa
-    check = (cube_moves | octa_moves) & ((side == white) ? globals[id].bitboards[I] : globals[id].bitboards[i]);
-    if (IsSet(check)) return true;
+    attackers = (side == white) ? (globals[id].bitboards[C] | globals[id].bitboards[I]) : (globals[id].bitboards[c] | globals[id].bitboards[i]);
+    check = cube_lines[block] & attackers;
+    if (IsSet(check)) {
+        check = GetCubeMoves(id, block) & attackers;
+        if (IsSet(check)) return true;
+    }
 
     // attacked by dodecas
     check = dodeca_attacks[block] & ((side == white) ? globals[id].bitboards[D] : globals[id].bitboards[d]);
@@ -387,6 +389,9 @@ inline bool is_block_attacked(char id, int block, char side) {
 }
 
 #define IsInCheck(id, side, type, target, sphere_source)  ((type != S) ? is_block_attacked(id, sphere_source, !side) : is_block_attacked(id, target, !side))
+//After a move from a position not in check, only a sphere move or a piece leaving a sphere line can expose the sphere
+#define LeavesInCheck(id, side, type, source, target, sphere_source, in_check) \
+    ((in_check || type == S || GetBit(octa_lines[sphere_source], source) || GetBit(cube_lines[sphere_source], source)) && IsInCheck(id, side, type, target, sphere_source))
 #define GetSphereSource(id, side) ((side == white) ? BitScan(side, globals[id].bitboards[S]) : BitScan(side, globals[id].bitboards[s]))
 
 // Moves the given move to the front, if present
@@ -1281,7 +1286,7 @@ static inline int QSearch(char id, int ply_depth, int list_index, int ply, char 
 
         MakeKnownMove(id, side, type, capture, promotion, source, target);
 
-        if (IsInCheck(id, side, type, target, sphere_source)) {
+        if (LeavesInCheck(id, side, type, source, target, sphere_source, list_index >= QCHECK_PLIES)) { //Check unknown past QCHECK_PLIES
             ReverseMove(id, side, type, capture, promotion, source, target);
             continue;
         }
@@ -1410,7 +1415,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
         
         MakeKnownMove(id, side, type, capture, promotion, source, target);
 
-        if (IsInCheck(id, side, type, target, sphere_source)) {
+        if (LeavesInCheck(id, side, type, source, target, sphere_source, in_check)) {
             ReverseMove(id, side, type, capture, promotion, source, target);
             continue;
         }
