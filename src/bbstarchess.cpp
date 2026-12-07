@@ -10,6 +10,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <cmath>
 #include "Int343_64.h"
 #include "constants.h"
 #include "utils.h"
@@ -1209,6 +1210,17 @@ void ClearTimeNodeValues() {
     ABORT_GAME = false;
 }
 
+//Late move reductions: grow with log(depth) * log(move number), one less on the main line
+#define LMR_BASE 0.75
+#define LMR_DIV 2.25
+int LMR_TABLE[MAX_DEPTH+1][MAX_MOVE_COUNT_SIZE];
+
+void InitReductions() {
+    for (int d = 1; d <= MAX_DEPTH; d++)
+        for (int m = 1; m < MAX_MOVE_COUNT_SIZE; m++)
+            LMR_TABLE[d][m] = (int)(LMR_BASE + log((double)d) * log((double)m) / LMR_DIV);
+}
+
 #define FutilityMoveCount(improving, depth) (improving ? (9 + depth * depth) : (9 + depth * depth) / 2)
 
 #define QCHECK_PLIES 2 // Quiescence plies that answer check with all moves
@@ -1449,13 +1461,19 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
             score = -SubSearch(id, ply_depth - 1 + extensions, list_index+1, !side, new_key, true, -beta, -alpha);
         }
         else { //Late Move Reduction (LMR)
+            int reduction = 0;
             if (!in_check &&
-                !PvNode && 
                 legal_moves >= FullDepthMoves &&
                 ply_depth >= ReductionLimit &&
                 !IsCapture(capture) &&
-                promotion == 0)
-                score = -SubSearch(id, ply_depth - 2, list_index+1, !side, new_key, true, -alpha - 1, -alpha); //-beta would be -alpha - 1 in proper LMR
+                promotion == 0) {
+                reduction = LMR_TABLE[ply_depth < MAX_DEPTH ? ply_depth : MAX_DEPTH][legal_moves] - PvNode;
+                if (reduction < 1) reduction = (PvNode) ? 0 : 1;
+                if (reduction > ply_depth - 1) reduction = ply_depth - 1;
+            }
+
+            if (reduction > 0)
+                score = -SubSearch(id, ply_depth - 1 - reduction, list_index+1, !side, new_key, true, -alpha - 1, -alpha);
             else
                 score = alpha + 1;
 
@@ -1734,6 +1752,7 @@ void init_variables()
     init_rays_directions_edges();
     init_tetra_isolation_masks();
     init_random_keys();
+    InitReductions();
 
     //New Game Variables
     ClearTranspositionTable();
