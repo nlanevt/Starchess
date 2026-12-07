@@ -2,13 +2,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <iostream>
-#include <sstream>
 #include <cstdint>
-#include <bit>
 #include <vector>
 #include <chrono>
 #include <thread>
-#include <mutex>
 #include <atomic>
 #include <cmath>
 #include "Int343_64.h"
@@ -392,13 +389,6 @@ inline bool is_block_attacked(char id, int block, char side) {
 #define IsInCheck(id, side, type, target, sphere_source)  ((type != S) ? is_block_attacked(id, sphere_source, !side) : is_block_attacked(id, target, !side))
 #define GetSphereSource(id, side) ((side == white) ? BitScan(side, globals[id].bitboards[S]) : BitScan(side, globals[id].bitboards[s]))
 
-void print_move(long move) {
-    char type = get_move_piece(move);
-    int source = get_move_source(move);
-    int target = get_move_target(move);
-    printf("%c-%d-%d", ascii_pieces[type], source, target);
-}
-
 // Moves the given move to the front, if present
 static inline void MoveToFront(MoveStack &stack, long move) {
     if (move == 0) return;
@@ -650,35 +640,6 @@ inline void MakeKnownMove(char id, char side, int attacker, char capture, char p
         PopBit(globals[id].bitboards[tti(!side, capture)], target);
         PopBit(globals[id].occupancies[!side], target);
     }
-}
-
-//Used for SEE and other applications where capture is guaranteed
-inline void MakeCapture(char id, char side, int attacker, char capture, int source, int target) {
-    PopBit(globals[id].bitboards[tti(side, attacker)], source);
-    SetBit(globals[id].bitboards[tti(side, attacker)], target);
-
-    PopBit(globals[id].occupancies[side], source);
-    SetBit(globals[id].occupancies[side], target);
-    PopBit(globals[id].occupancies[both], source);
-    SetBit(globals[id].occupancies[both], target);
-
-    PopBit(globals[id].bitboards[tti(!side, capture)], target);
-    PopBit(globals[id].occupancies[!side], target);
-}
-
-//Used for reversing a SEE known capture
-inline void ReverseCapture(char id, char side, int attacker, char capture, int source, int target) {
-    PopBit(globals[id].bitboards[tti(side, attacker)], target);
-    SetBit(globals[id].bitboards[tti(side, attacker)], source);
-    
-    PopBit(globals[id].occupancies[side], target);
-    SetBit(globals[id].occupancies[side], source);
-    PopBit(globals[id].occupancies[both], target);
-    SetBit(globals[id].occupancies[both], source);
-
-    SetBit(globals[id].bitboards[tti(!side, capture)], target);
-    SetBit(globals[id].occupancies[!side], target);
-    SetBit(globals[id].occupancies[both], target);
 }
 
 inline void ReverseMove(char id, char side, int attacker, char capture, char promotion, int source, int target) {
@@ -1777,20 +1738,6 @@ void init_variables()
  ==================================
 \**********************************/
 
-void TestBitBoards() {
-    string response;
-    int block = 0;
-    int max = 343;
-    Int343 bits;
-    while (true) {
-        if (block >= max) block = 0;
-        cout << ">> " << block;
-        getline(cin, response);
-        printf("white: %d, black: %d", position_scores[T][block], position_scores[T][mirror_score[block]]);
-        block++;
-    }
-}
-
 void PrintEndGameMetrics() {
     AVERAGE_SEARCH_TIME = (TURN > 0) ? AVERAGE_SEARCH_TIME / TURN : 0;
 
@@ -1811,18 +1758,6 @@ void PrintTitle() {
     cout << "Depth = " << DEPTH << " | QDepth = " << QDEPTH << "\t";
     cout << "Thread Count = " << THREAD_COUNT << "\t";
     cout << "Timeout = " << GetTimeStampString(TIME_LIMIT) << "\n";
-}
-
-//Splits the string str and puts it in out
-void tokenize(string const &str, const char delim, vector<string> &out)
-{
-    // construct a stream from the string
-    stringstream ss(str);
- 
-    string s;
-    while (std::getline(ss, s, delim)) {
-        out.push_back(s);
-    }
 }
 
 //Used by UI and SelfPlay
