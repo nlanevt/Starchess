@@ -170,8 +170,15 @@ struct SearchResult {
     }
 };
 
+//Material + position score of one piece, white positive (icosas have no position score)
+static inline int PieceScore(char side, char type, int block) {
+    int position = (type == I) ? 0 : position_scores[type][(side == white) ? block : mirror_score[block]];
+    return material_score[type + 6 * side] + ((side == white) ? position : -position);
+}
+
  struct Global {
     Int343 bitboards[12];
+    int material_position = 0; //Sum of PieceScore, kept up to date by MakeKnownMove and ReverseMove
     Int343 occupancies[3];
     long nodes_searched = 0;
     long killer_moves[2][MAX_DEPTH];
@@ -190,6 +197,11 @@ struct SearchResult {
     void CleanAndBuild(int id, bool EndGame) {
         for (int i = 0; i < 12; i++) bitboards[i] = Bitboards[i];
         for (int i = 0; i < 3; i++) occupancies[i] = Occupancies[i];
+        material_position = 0;
+        for (int i = 0; i < 12; i++) {
+            Int343 pieces = bitboards[i]; int block;
+            while ((block = ForwardScanPop(&pieces)) >= 0) material_position += PieceScore(i / 6, i % 6, block);
+        }
         for (int depth = 0; depth < DEPTH; depth++) mstack[depth].Clear();
         for (int depth = 0; depth < QDEPTH; depth++) qstack[depth].Clear();
         nodes_searched = 0;
@@ -624,9 +636,17 @@ static inline void WriteToHashTable(U64 hash_key, int ply_depth, int score, int 
 \**********************************/
 
 
+//Change in material_position from a move
+static inline int MoveScoreDelta(char side, int attacker, char capture, char promotion, int source, int target) {
+    int delta = PieceScore(side, (promotion) ? I : attacker, target) - PieceScore(side, (promotion) ? T : attacker, source);
+    if (IsCapture(capture)) delta -= PieceScore(!side, capture, target);
+    return delta;
+}
+
 //Used by engine
 //Alters the threaded bitboards
 inline void MakeKnownMove(char id, char side, int attacker, char capture, char promotion, int source, int target) {
+    globals[id].material_position += MoveScoreDelta(side, attacker, capture, promotion, source, target);
     if (!promotion) {
         PopBit(globals[id].bitboards[tti(side, attacker)], source);
         SetBit(globals[id].bitboards[tti(side, attacker)], target);
@@ -648,6 +668,7 @@ inline void MakeKnownMove(char id, char side, int attacker, char capture, char p
 }
 
 inline void ReverseMove(char id, char side, int attacker, char capture, char promotion, int source, int target) {
+    globals[id].material_position -= MoveScoreDelta(side, attacker, capture, promotion, source, target);
     if (!promotion) {
         PopBit(globals[id].bitboards[tti(side, attacker)], target);
         SetBit(globals[id].bitboards[tti(side, attacker)], source);
@@ -749,45 +770,42 @@ inline int GetSafeSphereRegionAttacksPercent(char id, char attacking_side, int s
     return (safe_attacks * 100) / sphere_attacks_count;
 }
 
+#define LAYER_MASK ((1ULL << 49) - 1)
+#define COLUMN_NOT_FIRST 0x1FBF7EFDFBF7EULL //Columns with a lower neighbor in the same row
+#define COLUMN_NOT_LAST 0xFDFBF7EFDFBFULL //Columns with a higher neighbor in the same row
+
+//The 49 blocks of one depth layer
+static inline U64 GetLayer(const Int343 &bitboard, int depth) {
+    int start = depth * 49, word = start / 64, offset = start % 64;
+    U64 layer = bitboard.Bits[5 - word] >> offset;
+    if (offset > 15) layer |= bitboard.Bits[4 - word] << (64 - offset);
+    return layer & LAYER_MASK;
+}
+
+//Tetras with no tetra in a neighboring column, on any layer
+static inline int CountIsolatedTetras(const Int343 &tetras) {
+    U64 layers[7], columns = 0;
+    for (int d = 0; d < 7; d++) columns |= (layers[d] = GetLayer(tetras, d));
+    U64 supported = ((columns << 1) & COLUMN_NOT_FIRST) | ((columns >> 1) & COLUMN_NOT_LAST) | (columns << 7) | (columns >> 7);
+    int count = 0;
+    for (int d = 0; d < 7; d++) count += __builtin_popcountll(layers[d] & ~supported);
+    return count;
+}
+
 inline int Evaluation(char id, char side, bool full_eval) {
-    int block, score = 0; Int343 bitboard; Int343 moves;
+    int block, score = globals[id].material_position; Int343 bitboard;
 
     if (globals[id].IsEndGame) score += (side == white) ? 3 : -3; //Add points for tempo
     else score += (side == white) ? 10 : -10; //Add points for tempo
 
-    //Add white scores --------------------------------------------------------------------------------------------------------------------
-    bitboard = globals[id].bitboards[T]; while((block = ForwardScanPop(&bitboard)) >= 0) {
-        score += material_score[T]; score += position_scores[T][block]; 
-        if (full_eval) {
-            score -= (!IsSet((tetra_isolation_masks[block % 49] & globals[id].bitboards[T]))) ? 10 : 0; 
-        }
-    }
-    bitboard = globals[id].bitboards[D]; while((block = ForwardScanPop(&bitboard)) >= 0) { score += material_score[D]; score += position_scores[D][block];}
-    bitboard = globals[id].bitboards[O]; while((block = ForwardScanPop(&bitboard)) >= 0) { score += material_score[O]; score += position_scores[O][block]; }
-    bitboard = globals[id].bitboards[C]; while((block = ForwardScanPop(&bitboard)) >= 0) { score += material_score[C]; score += position_scores[C][block]; }
-    score += (Count(globals[id].bitboards[I]) * material_score[I]); //Add the White Icosa material scores
-    bitboard = globals[id].bitboards[S]; while((block = ForwardScanPop(&bitboard)) >= 0) { 
-        score += material_score[S]; score += position_scores[S][block]; 
-        if (full_eval && side == white) {
-            score -= (globals[id].IsEndGame) ? GetSafeSphereRegionAttacksPercent(id, black, block) : HasSafeCheck(id, black, block) * 7;
-        }
-    }
+    if (full_eval) {
+        score += 10 * (CountIsolatedTetras(globals[id].bitboards[t]) - CountIsolatedTetras(globals[id].bitboards[T]));
 
-    //Subtract black scores (material_score contains negative values) ----------------------------------------------------------------------
-    bitboard = globals[id].bitboards[t]; while((block = ForwardScanPop(&bitboard)) >= 0) {score += material_score[t]; 
-        score -= position_scores[T][mirror_score[block]]; 
-        if (full_eval) {
-            score += (!IsSet((tetra_isolation_masks[block % 49] & globals[id].bitboards[t]))) ? 10 : 0;
-        }
-    }
-    bitboard = globals[id].bitboards[d]; while((block = ForwardScanPop(&bitboard)) >= 0) { score += material_score[d]; score -= position_scores[D][mirror_score[block]]; }
-    bitboard = globals[id].bitboards[o]; while((block = ForwardScanPop(&bitboard)) >= 0) { score += material_score[o]; score -= position_scores[O][mirror_score[block]]; }
-    bitboard = globals[id].bitboards[c]; while((block = ForwardScanPop(&bitboard)) >= 0) { score += material_score[c]; score -= position_scores[C][mirror_score[block]]; }
-    score += (Count(globals[id].bitboards[i]) * material_score[i]); //Add the Black Icosa material scores
-    bitboard = globals[id].bitboards[s]; while((block = ForwardScanPop(&bitboard)) >= 0) { 
-        score += material_score[s]; score -= position_scores[S][mirror_score[block]]; 
-        if (full_eval && side == black) {
-            score += (globals[id].IsEndGame) ? GetSafeSphereRegionAttacksPercent(id, white, block) : HasSafeCheck(id, white, block) * 7;
+        //Sphere safety, for the side to move
+        bitboard = globals[id].bitboards[tti(side, S)]; 
+        if ((block = ForwardScanPop(&bitboard)) >= 0) {
+            int danger = (globals[id].IsEndGame) ? GetSafeSphereRegionAttacksPercent(id, !side, block) : HasSafeCheck(id, !side, block) * 7;
+            score += (side == white) ? -danger : danger;
         }
     }
 
@@ -1717,7 +1735,6 @@ void init_variables()
     //Static variables
     init_attacks();
     init_rays_directions_edges();
-    init_tetra_isolation_masks();
     init_random_keys();
     InitReductions();
 
