@@ -249,7 +249,6 @@ Global globals[MAX_THREADS]; //GLOBAL
 #define GetValidDodecaMoves(id, side, block) (dodeca_attacks[block] ^ (dodeca_attacks[block] & globals[id].occupancies[side]))
 #define GetValidSphereMoves(id, side, block) (sphere_attacks[block] ^ (sphere_attacks[block] & globals[id].occupancies[side]))
 #define EncodeNullMove(side) (encode_move(0, 0, 0, 0, 0, side))
-#define IsNullMove(move) ((move << 5) == 0)
 
 /*
 * Process:
@@ -1403,13 +1402,15 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
             return static_eval;
         }
 
-        //Null Move Pruning
-        if (CanDoNullMove && ply_depth >= 3) {
+        //Null Move Pruning: only when ahead, and not with only tetras and the sphere left
+        if (CanDoNullMove && ply_depth >= 3 && static_eval >= beta &&
+            Count(globals[id].occupancies[side]) - Count(globals[id].bitboards[tti(side, T)]) > 1) {
+            int nm_depth = ply_depth - 4 - ply_depth / 3;
             long null_move = EncodeNullMove(side);
             new_key = MakeNullMoveKey(hash_key);
             globals[id].mstack[list_index].move = null_move; //Store null move in stack
             globals[id].mstack[list_index].static_eval = static_eval; //Store static eval in stack
-            score = -SubSearch(id, ply_depth - 3, list_index+1, !side, new_key, false, -beta, -beta + 1);
+            score = -SubSearch(id, nm_depth, list_index+1, !side, new_key, false, -beta, -beta + 1);
             if (score >= beta) {
                 globals[id].mstack[list_index].Clear();
                 return beta;
