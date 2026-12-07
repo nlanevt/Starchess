@@ -642,7 +642,6 @@ Int343 octa_edge_masks[343];
 Int343 cube_edge_masks[343];
 Int343 octa_lines[343]; //All octa rays from a block, ignoring blockers
 Int343 cube_lines[343]; //All cube rays from a block, ignoring blockers
-Int343 tetra_isolation_masks[49];
 
 
 // Generate Tetra Attacks
@@ -684,19 +683,6 @@ Int343 build_tetra_moves(char side, int block) {
 
     return moves;
 }
-
-Int343 build_tetra_isolation_mask(int rf) {
-    Int343 mask; Int343 bit;
-    SetBit(bit, 0);
-    for (int d = 0; d < 7; d++) {
-        if ((rf % 7) > 0) mask |= (bit << ((d * 49) + rf - 1)); //Left File
-        if ((rf % 7) < 6) mask |= (bit << ((d * 49) + rf + 1)); //Right file
-        if (rf > 6) mask |= (bit << ((d * 49) + rf - 7)); //Below file
-        if (rf < 42) mask |= (bit << ((d * 49) + rf + 7)); //Below file
-    }
-    return mask;
-}
-
 
 //>>97 forward left
 //>>99 forward right
@@ -938,12 +924,6 @@ void init_attacks() {
         tetra_moves[black][block] = build_tetra_moves(black, block);
         dodeca_attacks[block] = build_dodeca_attacks(block);
         sphere_attacks[block] = build_sphere_attacks(block);
-    }
-}
-
-void init_tetra_isolation_masks() {
-    for (int rf = 0; rf < 49; rf++) {
-        tetra_isolation_masks[rf] = build_tetra_isolation_mask(rf);
     }
 }
 
