@@ -1429,7 +1429,7 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
                 if (!PvNode && globals[id].mstack[list_index].moves[i].score < -205 * ply_depth) continue; //prune bad SEE captures; //find a way to store this
             }
             else {
-                if (legal_moves >= futility_move_count && type != T) continue; //Move Count Pruning for quiet moves. Not dependent on PvNode
+                if (!PvNode && legal_moves >= futility_move_count && type != T) continue; //Move count pruning; doesn't occur on the main line.
                 if (!PvNode && ply_depth < 13 && static_eval + 103 + 138 * ply_depth <= alpha) continue;
             }
         }
@@ -1844,6 +1844,8 @@ void SelfPlay() {
     bool log_timed = false;
     int log_counter = 0;
     int log_max = 0;
+    int board_every = 0; //logrun: board printed every n turns
+    int board_counter = 0;
 
     SearchResult search_result;
     char type, capture, promotion, side; int source, target;
@@ -1882,6 +1884,14 @@ void SelfPlay() {
             log_counter = 0;
             is_continuous = true;
         }
+        if (!response.compare(0, 6, "logrun")) { //logrun <n>: log to the end of the game, board every n turns
+            board_every = (response.size() > 6) ? atoi(response.c_str() + 6) : 10;
+            if (board_every < 1) board_every = 10;
+            board_counter = 0;
+            log_only = true;
+            log_timed = false;
+            is_continuous = true;
+        }
 
         if (!response.compare("new") || new_game) {
             init_variables();
@@ -1911,6 +1921,12 @@ void SelfPlay() {
         if (search_result.flag == CHECKMATE || 
             search_result.flag == STALEMATE ||
             search_result.flag == DRAW_GAME) {
+
+            if (board_every) {
+                print_full_board_horizontal(TURN+1, SIDE, Bitboards);
+                board_every = 0;
+                log_only = false;
+            }
 
             cout << "****************************\n" <<
                     "============================\n";
@@ -1945,6 +1961,11 @@ void SelfPlay() {
 
             //Make the move just searched, if not a checkmate/stalemate
             MakeRealMove({search_result.final_hash_key, search_result.final_move});
+
+            if (board_every && ++board_counter >= board_every) {
+                print_full_board_horizontal(TURN+1, SIDE, Bitboards);
+                board_counter = 0;
+            }
         }
     }
 }
