@@ -2279,8 +2279,10 @@ Int343 get_legal_moves(int type, int side, int block) {
 #define DllExport __attribute__(( visibility("default")))
 extern "C"
 {
+    //Also sets the start position, so AddToTurnList can replay a saved game's moves
     DllExport void InitVariables() {
         init_variables();
+        init_bitboards((char *)START_POSITION);
     }
 
     DllExport void InitStartPosition(char * fen) {
@@ -2299,7 +2301,7 @@ extern "C"
         MakeRealMove(turn);
     }
 
-    DllExport long Search(int side) {
+    DllExport int32_t Search(int side) {
         ClearTimeNodeValues();
         
         SearchResult search_result = FindBestMove(side);
@@ -2441,15 +2443,15 @@ extern "C"
         return GetBitsU64(BB_VALUE, index);
     }
 
-    DllExport long GetMoveAtTurn(int turn) {
+    DllExport int32_t GetMoveAtTurn(int turn) {
         if (turn < 0 || turn >= TURN || turn >= MAX_TURNS) return 0;
         return TurnList[turn].move;
     }
 
-    DllExport void AddToTurnList(long move) {
+    //Replays a saved move on the board, so each turn's repetition key matches the game
+    DllExport void AddToTurnList(int32_t move) {
         U64 key = MakeTTKey(BuildTranspositionKey(get_move_side(move)), move);
-        Turn turn = {key, move};
-        AddToTurnList(turn);
+        MakeRealMove({key, move});
     }
 
     DllExport int GetTurn() {
