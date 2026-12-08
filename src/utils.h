@@ -252,16 +252,6 @@ void load_bar() {
  ==================================
 \**********************************/
 
-string ToStringU128(U128 num) {
-    string str;
-    do {
-        int digit = num % 10;
-        str = to_string(digit) + str;
-        num = (num - digit) / 10;
-    } while (num != 0);
-    return str;
-}
-
 #define MaxValue(a, b) (a >= b ? a : b)
 
 #define tti(side, type) (((side) * 6) + (type)) //Type to Index conversion, for accessing Bitboards
