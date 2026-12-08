@@ -8,6 +8,7 @@
 #include <thread>
 #include <atomic>
 #include <cmath>
+#include <random>
 #include "Int343_64.h"
 #include "constants.h"
 #include "utils.h"
@@ -39,6 +40,9 @@ int TURN = 0; //The current turn tracker //GLOBAL
 int DEPTH = MAX_DEPTH; //8
 int QDEPTH = MAX_QDEPTH; //12
 size_t THREAD_COUNT = MAX_THREADS;
+
+enum { EASY, NORMAL, HARD };
+int DIFFICULTY = NORMAL; //The app sets it per game; command line tools use HARD
 
 struct Turn {
     U64 key;
@@ -1506,6 +1510,9 @@ static inline int SubSearch(const char id, const int ply_depth, const int list_i
     return alpha;
 }
 
+//Easy picks a random move among those within this margin of the best, better ones likelier
+#define EASY_MARGIN 150
+
 // Searches the root moves in (alpha, beta) and returns the best score
 static inline int RootSearch(char id, int ply_depth, char side, int alpha, int beta) {
     globals[id].total_depth = ply_depth;
@@ -1562,10 +1569,13 @@ static inline int RootSearch(char id, int ply_depth, char side, int alpha, int b
         globals[id].mstack[list_index].move = move;
         globals[id].mstack[list_index].static_eval = static_eval;
 
+        //Easy widens the window by its margin, so every move close to the best gets an exact score
+        int lower = (DIFFICULTY == EASY && alpha > -INF) ? alpha - EASY_MARGIN : alpha;
         if (!IsRepeated(hash_key))
-            score = -SubSearch(id, ply_depth-1, list_index+1, !side, hash_key, true, -beta, -alpha);
+            score = -SubSearch(id, ply_depth-1, list_index+1, !side, hash_key, true, -beta, -lower);
         else
-            score = alpha;
+            score = (DIFFICULTY == EASY) ? -INF : alpha;
+        root_moves[i].score = score;
 
         ReverseMove(id, side, type, capture, promotion, source, target);
 
@@ -1657,46 +1667,73 @@ static inline void Negamax(char id, int ply_depth, char side) {
     }
 }
 
+static mt19937 random_generator(random_device{}());
+
+static SearchResult PickEasyMove(char side, SearchResult result) {
+    Move *root_moves = globals[0].root_moves;
+    int count = globals[0].root_count, best = -INF, total = 0;
+    for (int i = 0; i < count; i++) best = MaxValue(best, root_moves[i].score);
+    if (best == -INF) return result;
+    for (int i = 0; i < count; i++)
+        if (root_moves[i].score > best - EASY_MARGIN) total += root_moves[i].score - best + EASY_MARGIN;
+
+    int pick = random_generator() % total, i = 0;
+    for (; i < count; i++) {
+        if (root_moves[i].score <= best - EASY_MARGIN) continue;
+        pick -= root_moves[i].score - best + EASY_MARGIN;
+        if (pick < 0) break;
+    }
+
+    result.final_move = root_moves[i].encoding;
+    result.final_score = root_moves[i].score;
+    result.final_hash_key = MakeTTKey(BuildTranspositionKey(side), result.final_move);
+    result.flag = IsDrawnGame({result.final_hash_key, result.final_move}) ? DRAW_GAME : FOUND_MOVE;
+    return result;
+}
+
 static inline SearchResult FindBestMove(char side) {
     StartTimer();
 
     SearchResult best_result;
 
+    //Easy searches 2 plies, Normal 4, both on one thread; Hard has no depth limit
+    size_t thread_count = (DIFFICULTY == HARD) ? THREAD_COUNT : 1;
+    int ply_depth = (DIFFICULTY == EASY) ? 2 : (DIFFICULTY == NORMAL) ? 4 : DEPTH;
+
     vector<thread> threads;
-    threads.reserve(THREAD_COUNT);
-    int ply_depth = DEPTH;
+    threads.reserve(thread_count);
 
     bool IsEndGame = Count(Occupancies[both]) <= 40;
 
     NewSearchTranspositionTable();
 
     //Reset global values
-    for (int id = 0; id < THREAD_COUNT; id++) {
+    for (int id = 0; id < thread_count; id++) {
         globals[id].CleanAndBuild(id, IsEndGame);
     }
 
     //Generate Threads
-    for (int id = 0; id < THREAD_COUNT; id++) {
+    for (int id = 0; id < thread_count; id++) {
         threads.emplace_back([id, ply_depth, side]{
             Negamax(id, ply_depth, side);
         });
     }
 
 
-    for (int id = 0; id < THREAD_COUNT; id++) {
+    for (int id = 0; id < thread_count; id++) {
         threads[id].join();
     }
 
     //Checkmate or stalemate
     if (globals[0].root_count == 0) {
-        for (int id = 0; id < THREAD_COUNT; id++) NODES_SEARCHED += globals[id].nodes_searched;
+        for (int id = 0; id < thread_count; id++) NODES_SEARCHED += globals[id].nodes_searched;
         COMPLETED_DEPTH = 0;
         return globals[0].search_result;
     }
 
     //Deepest completed iteration wins; higher score breaks ties
     int best_id = -1, started_depth = 0;
-    for (int id = 0; id < THREAD_COUNT; id++) {
+    for (int id = 0; id < thread_count; id++) {
         NODES_SEARCHED += globals[id].nodes_searched;
         if (globals[id].search_result.search_depth > started_depth) started_depth = globals[id].search_result.search_depth;
 
@@ -1711,6 +1748,8 @@ static inline SearchResult FindBestMove(char side) {
 
     //No iteration completed: use the partial result
     if (best_id < 0) best_result = globals[0].search_result;
+
+    if (DIFFICULTY == EASY && best_id >= 0) best_result = PickEasyMove(side, best_result);
 
     best_result.search_depth = started_depth; //SrchD
     COMPLETED_DEPTH = best_result.completed_depth;
@@ -2155,7 +2194,8 @@ void RunKeyTest() {
 // Plays one move for tools/match.py: move <ms> <threads> <fen> <w|b> [history file of earlier FENs]
 // Prints "RESULT <flag> <score> <completed depth> <new fen>"
 void RunMoveCommand(int argc, char **argv) {
-    if (argc < 6) { printf("Usage: move <ms> <threads> <fen> <w|b>\n"); return; }
+    if (argc < 6) { printf("Usage: move <ms> <threads> <fen> <w|b> [history] [level 0-2]\n"); return; }
+    if (argc >= 8) DIFFICULTY = atoi(argv[7]);
     string fen = string(argv[4]) + " " + argv[5];
     THREAD_COUNT = MaxValue(atoi(argv[3]), 1);
     if (THREAD_COUNT > MAX_THREADS) THREAD_COUNT = MAX_THREADS;
@@ -2341,6 +2381,11 @@ extern "C"
         return THREAD_COUNT;
     }
 
+    //0 Easy, 1 Normal, 2 Hard
+    DllExport void SetDifficulty(int level) {
+        if (level >= EASY && level <= HARD) DIFFICULTY = level;
+    }
+
     DllExport void SetThreadCount(size_t thread_count) {
         THREAD_COUNT = (thread_count <= MAX_THREADS) ? thread_count : MAX_THREADS;
     }
@@ -2493,6 +2538,7 @@ extern "C"
 * Y Iterative Deepening
 */
 int main(int argc, char **argv) {
+    DIFFICULTY = HARD;
 
     if (argc >= 2 && string(argv[1]) == "bench") { RunBenchCommand(argc, argv); return 0; }
     if (argc >= 2 && string(argv[1]) == "benchgen") { GenerateBenchPositions(); return 0; }
