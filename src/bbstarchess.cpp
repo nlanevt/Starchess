@@ -915,7 +915,7 @@ static inline int ScoreMove(char id, int list_index, long move, char side, char 
  
  ==================================
 \**********************************/
-#define EMPTY_MOVE_THRESHOLD 50
+#define EMPTY_MOVE_THRESHOLD 150 //Plies without a capture or tetra move before a draw (75 moves each)
 
 static inline bool IsRepeated(U64 new_position) {
     if (TURN >= 8 && (new_position == TurnList[TURN-4].key || new_position == TurnList[TURN-6].key || new_position == TurnList[TURN-8].key)) {
