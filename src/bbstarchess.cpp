@@ -940,7 +940,7 @@ bool IsThreefoldRepetition(U64 move_key) {
     return false;
 }
 
-//Doesn't necessarily use 50 as the threshold
+//Draw after EMPTY_MOVE_THRESHOLD plies without a capture or tetra move
 bool IsEmptyMoveRule(long move) {
     if (TURN >= MAX_TURNS) return true;
 
@@ -996,7 +996,7 @@ bool IsDrawnGame(Turn turn) {
     //threefold repetition
     if (IsThreefoldRepetition(turn.key)) return true;
 
-    //fifty move rule: if after fifty moves no pawn was moved and no captures occurred.
+    //Draw rule: EMPTY_MOVE_THRESHOLD plies without a capture or tetra move
     if (IsEmptyMoveRule(turn.move)) return true;
     
     //Insufficient Material
