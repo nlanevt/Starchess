@@ -13,7 +13,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 CHECKMATE, STALEMATE, DRAW_GAME = 100, 101, 102
-PIECE_VALUES = {'t': 100, 'd': 320, 'o': 325, 'c': 500, 'i': 1000}
+PIECE_VALUES = {'t': 100, 'd': 320, 'o': 450, 'c': 500, 'i': 1000}
 ADJUDICATE_MARGIN = 1000
 
 
