@@ -928,11 +928,11 @@ static inline bool IsRepeated(U64 new_position) {
 bool IsThreefoldRepetition(U64 move_key) {
     if (TURN >= MAX_TURNS) return true;
 
-    //threefold repetition
+    //threefold repetition: two earlier occurrences plus this one
     int repetition_counter = 0;
     for (int i = (TURN < MAX_TURNS) ? TURN-2 : (MAX_TURNS / 4); i >= 0; i--) {
         if (move_key == TurnList[i].key) repetition_counter++;
-        if (repetition_counter >= 3) {
+        if (repetition_counter >= 2) {
             return true;
         }
     }
@@ -962,47 +962,29 @@ bool IsEmptyMoveRule(long move) {
     return fifty_rule;
 }
 
-bool IsInsufficientMaterial() {
-    //If both sides only have one king
-    //if one side has only one minor piece (dodeca, octa) and opponent is bare
-    //if both sides have a king and an octa, with the octas being the same color
-    if (Count(Bitboards[t]) > 0 || Count(Bitboards[T]) > 0 ||
-        Count(Bitboards[c]) > 0 || Count(Bitboards[C]) > 0 ||
-        Count(Bitboards[i]) > 0 || Count(Bitboards[I]) > 0) return false;
-
-    int black_octas = Count(Bitboards[o]);
-    int white_octas = Count(Bitboards[O]);
-    int black_dodecas = Count(Bitboards[d]);
-    int white_dodecas = Count(Bitboards[D]);
-
-    // If both sides only have one octa but on different colored squares, no draw.
-    if (black_octas == 1 && white_octas == 1 && black_dodecas + white_dodecas == 0 &&
-        (BitScanForward(Bitboards[o]) % 2) != (BitScanForward(Bitboards[O]) % 2))
-        return false;
-
-    //If either side has more than one minor piece, no draw
-    if (black_octas + black_dodecas > 1 ||
-        white_octas + white_dodecas > 1) return false;
-
-    //If both sides have at least one minor piece, no draw
-    if (black_octas + black_dodecas == 1 && white_octas + white_dodecas == 1) return false;
-
+//Dead position: checkmate is impossible when only Spheres and Octas on odd squares remain
+static inline bool IsDeadPosition(char id) {
+    Int343 *bb = globals[id].bitboards;
+    Int343 others = globals[id].occupancies[both] ^ bb[S] ^ bb[s] ^ bb[O] ^ bb[o];
+    if (IsSet(others)) return false;
+    Int343 octas = bb[O] | bb[o]; int block;
+    while ((block = ForwardScanPop(&octas)) >= 0)
+        if (block % 2 == 0) return false;
     return true;
 }
 
-bool IsDrawnGame(Turn turn) {
+//Draw after turn.move: repetition, EMPTY_MOVE_THRESHOLD rule or dead position (made: the move is already on the board)
+bool IsDrawnGame(char id, char side, Turn turn, bool made) {
     if (TURN >= MAX_TURNS) return true;
+    if (IsThreefoldRepetition(turn.key) || IsEmptyMoveRule(turn.move)) return true;
+    if (made) return IsDeadPosition(id);
 
-    //threefold repetition
-    if (IsThreefoldRepetition(turn.key)) return true;
-
-    //Draw rule: EMPTY_MOVE_THRESHOLD plies without a capture or tetra move
-    if (IsEmptyMoveRule(turn.move)) return true;
-    
-    //Insufficient Material
-    if (IsInsufficientMaterial()) return true;
-
-    return false;
+    char type = get_move_piece(turn.move), capture = get_move_capture(turn.move), promotion = get_move_promotion(turn.move);
+    int source = get_move_source(turn.move), target = get_move_target(turn.move);
+    MakeKnownMove(id, side, type, capture, promotion, source, target);
+    bool dead = IsDeadPosition(id);
+    ReverseMove(id, side, type, capture, promotion, source, target);
+    return dead;
 }
 
 static inline void GenerateMoves(char id, int list_index, char side, MoveStack &stack) {
@@ -1252,6 +1234,7 @@ static inline int QSearchEvasions(char id, int ply_depth, int list_index, int pl
 
 static inline int QSearch(char id, int ply_depth, int list_index, int ply, char side, U64 hash_key, int alpha, int beta) {
     if (ABORT_GAME) return 0;
+    if (IsDeadPosition(id)) return DRAW_VALUE;
 
     const bool PvNode = beta - alpha > 1;
 
@@ -1342,6 +1325,7 @@ static inline int QSearch(char id, int ply_depth, int list_index, int ply, char 
 
 static inline int SubSearch(const char id, const int ply_depth, const int list_index, const char side, const U64 hash_key, const bool CanDoNullMove, int alpha, int beta) {
      if (ABORT_GAME) return 0;
+     if (IsDeadPosition(id)) return DRAW_VALUE;
      if (ply_depth <= 0 || StopGame(id) || list_index >= DEPTH) return QSearch(id, QDEPTH, 0, list_index, side, hash_key, alpha, beta);
 
     //Set PV Length. This must occur here at the top.
@@ -1603,7 +1587,7 @@ static inline int RootSearch(char id, int ply_depth, char side, int alpha, int b
 
     globals[id].mstack[list_index].Clear();
 
-    if (IsDrawnGame({globals[id].search_result.final_hash_key, globals[id].search_result.final_move}))
+    if (IsDrawnGame(id, side, {globals[id].search_result.final_hash_key, globals[id].search_result.final_move}, false))
         globals[id].search_result.flag = DRAW_GAME;
     else
         globals[id].search_result.flag = FOUND_MOVE;
@@ -1687,7 +1671,7 @@ static SearchResult PickEasyMove(char side, SearchResult result) {
     result.final_move = root_moves[i].encoding;
     result.final_score = root_moves[i].score;
     result.final_hash_key = MakeTTKey(BuildTranspositionKey(side), result.final_move);
-    result.flag = IsDrawnGame({result.final_hash_key, result.final_move}) ? DRAW_GAME : FOUND_MOVE;
+    result.flag = IsDrawnGame(0, side, {result.final_hash_key, result.final_move}, false) ? DRAW_GAME : FOUND_MOVE;
     return result;
 }
 
@@ -2433,7 +2417,8 @@ extern "C"
 
         TURN--; //Hack to get the last turn and allow the IsDrawnGame methods to work.
         Turn last_turn = TurnList[TURN];
-        bool is_draw = IsDrawnGame(last_turn);
+        SetGlobalBitBoards();
+        bool is_draw = IsDrawnGame(0, 0, last_turn, true);
         TURN++;
 
         return is_draw;
