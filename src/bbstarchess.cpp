@@ -1146,7 +1146,7 @@ static inline void GenerateCaptures(char id, int list_index, char side) {
 \**********************************/
 #define FullDepthMoves 4
 #define ReductionLimit 2
-#define MAX_TIME_LIMIT 4000000 //4 seconds
+#define MAX_TIME_LIMIT 3000000 //3 seconds
 
 long long TIME_LIMIT = MAX_TIME_LIMIT;
 
@@ -1605,6 +1605,8 @@ static const int SkipPhase[] = { 0, 1, 0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
 static inline void Negamax(char id, int ply_depth, char side) {
     int previous_score = 0;
     bool has_previous_score = false;
+    long previous_move = 0;
+    int stable_depths = 0;
     
     for (int current_depth = 1; current_depth <= ply_depth; current_depth++) {
         if (StopGame(id))
@@ -1640,6 +1642,15 @@ static inline void Negamax(char id, int ply_depth, char side) {
                 has_previous_score = true;
                 globals[id].search_result.completed_depth = current_depth;
                 globals[id].completed_result = globals[id].search_result;
+
+                //Main thread stops after a finished depth: at once on a single legal move, past 1/3 of the time if the best move held for 2 depths, else past 1/2
+                if (id == 0) {
+                    long move = globals[id].search_result.final_move;
+                    stable_depths = (move == previous_move) ? stable_depths + 1 : 1;
+                    previous_move = move;
+                    if (globals[id].root_count == 1 || GetTimePassed() > (stable_depths >= 2 ? TIME_LIMIT / 3 : TIME_LIMIT / 2))
+                        TIMEOUT_STOPPED = true;
+                }
                 break;
             }
 
