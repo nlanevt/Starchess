@@ -6,7 +6,7 @@
  ==================================
 \**********************************/
 
-#define U64 unsigned long long
+typedef unsigned long long U64;
 
 struct Int343 {
 
@@ -31,7 +31,7 @@ public:
         Bits[5] = five;
     }
 
-    void Print() {
+    void Print() const {
         printf("%lluULL, %lluULL, %lluULL, %lluULL, %lluULL, %lluULL\n", Bits[0], Bits[1], Bits[2], Bits[3], Bits[4], Bits[5]);
     }
 
@@ -39,7 +39,7 @@ public:
          return Bits[i];
     }
 
-    inline Int343 operator<<(int count) {
+    inline Int343 operator<<(int count) const {
         Int343 result;
         int start = count / 64;
         int shift = count % 64;
@@ -56,7 +56,7 @@ public:
         return result;
     }
 
-    inline Int343 operator>>(int count) {
+    inline Int343 operator>>(int count) const {
         Int343 result;
         int start = 5 - (count / 64);
         int shift = count % 64;
@@ -72,7 +72,7 @@ public:
         return result;
     }
 
-    inline void operator&=(Int343 other) {
+    inline void operator&=(const Int343 &other) {
         Bits[0] &= other.Bits[0];
         Bits[1] &= other.Bits[1];
         Bits[2] &= other.Bits[2];
@@ -81,7 +81,7 @@ public:
         Bits[5] &= other.Bits[5];
     }
 
-    inline Int343 operator&(Int343 other) {
+    inline Int343 operator&(const Int343 &other) const {
         Int343 result;
         result.Bits[0] = Bits[0] & other.Bits[0];
         result.Bits[1] = Bits[1] & other.Bits[1];
@@ -92,7 +92,7 @@ public:
         return result;
     }
 
-    inline void operator|=(Int343 other) {
+    inline void operator|=(const Int343 &other) {
         Bits[0] |= other.Bits[0];
         Bits[1] |= other.Bits[1];
         Bits[2] |= other.Bits[2];
@@ -101,7 +101,7 @@ public:
         Bits[5] |= other.Bits[5];
     }
 
-    inline Int343 operator|(Int343 other) {
+    inline Int343 operator|(const Int343 &other) const {
         Int343 result;
         result.Bits[0] = Bits[0] | other.Bits[0];
         result.Bits[1] = Bits[1] | other.Bits[1];
@@ -112,7 +112,7 @@ public:
         return result;
     }
 
-    inline void operator^=(Int343 other) {
+    inline void operator^=(const Int343 &other) {
         Bits[0] ^= other.Bits[0];
         Bits[1] ^= other.Bits[1];
         Bits[2] ^= other.Bits[2];
@@ -121,7 +121,7 @@ public:
         Bits[5] ^= other.Bits[5];
     }
     
-    inline Int343 operator^(Int343 other) {
+    inline Int343 operator^(const Int343 &other) const {
         Int343 result;
         result.Bits[0] = Bits[0] ^ other.Bits[0];
         result.Bits[1] = Bits[1] ^ other.Bits[1];
@@ -132,7 +132,7 @@ public:
         return result;
     }
     
-    inline Int343 operator~() {
+    inline Int343 operator~() const {
         Int343 result;
         result.Bits[0] = ~Bits[0];
         result.Bits[1] = ~Bits[1];
@@ -144,7 +144,7 @@ public:
         return result;
     }
 
-    inline bool operator==(Int343 other) {
+    inline bool operator==(const Int343 &other) const {
         return Bits[0] == other.Bits[0] &&
             Bits[1] == other.Bits[1] &&
             Bits[2] == other.Bits[2] &&
@@ -153,20 +153,20 @@ public:
             Bits[5] == other.Bits[5];
     }
 
-    inline bool operator!() {
-        return !Bits[5] && !Bits[4] && !Bits[3] &&
-               !Bits[2] && !Bits[1] && !Bits[0];
+    inline bool operator!() const {
+        return !(Bits[0] | Bits[1] | Bits[2] | Bits[3] | Bits[4] | Bits[5]);
     }
 };
 
 
-#define SetBit(bitboard, block) (bitboard.Bits[5 - (block / 64)] |= 1ULL << (block % 64))
-#define GetBit(bitboard, block) (bitboard.Bits[5 - (block / 64)] & (1ULL << (block % 64)))
-#define PopBit(bitboard, block) (bitboard.Bits[5 - (block / 64)] &= ~(1ULL << (block % 64)))
-#define IsSet(bitboard) (bitboard.Bits[5] > 0 || bitboard.Bits[4] > 0 || bitboard.Bits[3] > 0 || bitboard.Bits[2] > 0 || bitboard.Bits[1] > 0 || bitboard.Bits[0] > 0)
-#define GetBitsU64(bitboard, index) (bitboard.Bits[index]) //index is from 0 to 5 with U64
+//Block b sits in word 5 - b / 64 at bit b % 64
+static inline void SetBit(Int343 &bitboard, int block) { bitboard.Bits[5 - (block >> 6)] |= 1ULL << (block & 63); }
+static inline U64 GetBit(const Int343 &bitboard, int block) { return bitboard.Bits[5 - (block >> 6)] & (1ULL << (block & 63)); }
+static inline void PopBit(Int343 &bitboard, int block) { bitboard.Bits[5 - (block >> 6)] &= ~(1ULL << (block & 63)); }
+static inline bool IsSet(const Int343 &bitboard) { return (bitboard.Bits[0] | bitboard.Bits[1] | bitboard.Bits[2] | bitboard.Bits[3] | bitboard.Bits[4] | bitboard.Bits[5]) != 0; }
+static inline U64 GetBitsU64(const Int343 &bitboard, int index) { return bitboard.Bits[index]; } //index 0 to 5
 
-static inline int Count(Int343 bitboard) {
+static inline int Count(const Int343 &bitboard) {
     return __builtin_popcountll(bitboard.Bits[5]) + __builtin_popcountll(bitboard.Bits[4])
          + __builtin_popcountll(bitboard.Bits[3]) + __builtin_popcountll(bitboard.Bits[2])
          + __builtin_popcountll(bitboard.Bits[1]) + __builtin_popcountll(bitboard.Bits[0]);
@@ -184,7 +184,7 @@ static inline int ForwardScanPop(Int343 *bitboard) {
     return -1;
 }
 
-static inline int BitScanForward(Int343 bitboard) {
+static inline int BitScanForward(const Int343 &bitboard) {
     if (bitboard.Bits[5] != 0) return __builtin_ctzll(bitboard.Bits[5]);
     if (bitboard.Bits[4] != 0) return 64 + __builtin_ctzll(bitboard.Bits[4]);
     if (bitboard.Bits[3] != 0) return 128 + __builtin_ctzll(bitboard.Bits[3]);
@@ -194,7 +194,7 @@ static inline int BitScanForward(Int343 bitboard) {
     return -1;
 }
 
-static inline int BitScanReverse(Int343 bitboard) {
+static inline int BitScanReverse(const Int343 &bitboard) {
     if (bitboard.Bits[0] != 0) return 320 + (63 - __builtin_clzll(bitboard.Bits[0]));
     if (bitboard.Bits[1] != 0) return 256 + (63 - __builtin_clzll(bitboard.Bits[1]));
     if (bitboard.Bits[2] != 0) return 192 + (63 - __builtin_clzll(bitboard.Bits[2]));
@@ -204,7 +204,7 @@ static inline int BitScanReverse(Int343 bitboard) {
     return -1;
 }
 
-static inline Int343 GetFirstBit(Int343 bitboard) {
+static inline Int343 GetFirstBit(const Int343 &bitboard) {
     Int343 result;
     if (bitboard.Bits[5] != 0) result.Bits[5] |= (bitboard.Bits[5] & -bitboard.Bits[5]); 
     else if (bitboard.Bits[4] != 0) result.Bits[4] |= (bitboard.Bits[4] & -bitboard.Bits[4]);
