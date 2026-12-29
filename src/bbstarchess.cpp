@@ -194,9 +194,11 @@ static inline int PieceScore(char side, char type, int block) {
     long pv_table[MAX_DEPTH][MAX_DEPTH]; // PV table [ply][ply]
     int total_depth = 0;
     bool IsEndGame = false;
+    char mopup = both; //Side far enough ahead to herd the other Sphere (both = none); set at the root
     SearchResult completed_result; // Last completed iteration
     Move root_moves[MAX_MOVE_COUNT_SIZE]; // Legal root moves, best first
     int root_count = -1; // -1 = not generated yet
+    U64 path_keys[MAX_DEPTH + 1]; //Position keys along the search path (a leaf can sit at MAX_DEPTH)
 
     void CleanAndBuild(int id, bool EndGame) {
         for (int i = 0; i < 12; i++) bitboards[i] = Bitboards[i];
@@ -215,6 +217,7 @@ static inline int PieceScore(char side, char type, int block) {
         memset(pv_length, 0, sizeof(pv_length));
         total_depth = 0;
         IsEndGame = EndGame;
+        mopup = both;
         root_count = -1;
         search_result.Clear();
         completed_result.Clear();
@@ -796,6 +799,46 @@ static inline int CountIsolatedTetras(const Int343 &tetras) {
     return count;
 }
 
+//Material of one side, Tetras included or not
+static inline int SideMaterial(char id, char side, bool tetras) {
+    int total = 0;
+    for (int type = tetras ? T : D; type < S; type++) total += Count(globals[id].bitboards[tti(side, type)]) * material_score[type];
+    return total;
+}
+
+#define MOPUP_LEAD 800 //Material lead that starts mop-up
+#define MOPUP_DEFENCE 500 //Most non-Tetra material the defender may have
+//Side to herd with, decided once per search: far ahead in the endgame against little defence
+static inline char MopUpSide(char id) {
+    for (char strong = white; strong <= black; strong++) {
+        int defence = SideMaterial(id, !strong, false);
+        int lead = SideMaterial(id, strong, true) - defence - Count(globals[id].bitboards[tti(!strong, T)]) * material_score[T];
+        if (defence <= MOPUP_DEFENCE && lead >= MOPUP_LEAD) return strong;
+    }
+    return both;
+}
+
+//Mop-up: fewer escape squares, Sphere at the edge, winning Sphere close by
+//This method exists to prevent aimless checking and mating near the end game, which
+//can produce drawn out games.
+static inline int MopUp(char id, char strong) {
+    char weak = !strong;
+    Int343 *bb = globals[id].bitboards;
+    int weak_block = BitScan(weak, bb[tti(weak, S)]), strong_block = BitScan(strong, bb[tti(strong, S)]);
+    PopBit(globals[id].occupancies[weak], weak_block); PopBit(globals[id].occupancies[both], weak_block); //Lines through the Sphere stay attacked
+    Int343 region = sphere_attacks[weak_block] ^ (sphere_attacks[weak_block] & globals[id].occupancies[weak]);
+    int block, escapes = 0;
+    while ((block = ForwardScanPop(&region)) >= 0) escapes += !is_block_attacked(id, block, strong);
+    SetBit(globals[id].occupancies[weak], weak_block); SetBit(globals[id].occupancies[both], weak_block);
+
+    int wx = weak_block % 7, wy = (weak_block / 7) % 7, wz = weak_block / 49;
+    int sx = strong_block % 7, sy = (strong_block / 7) % 7, sz = strong_block / 49;
+    int edge = abs(wx - 3) + abs(wy - 3) + abs(wz - 3);
+    int distance = MaxValue(MaxValue(abs(wx - sx), abs(wy - sy)), abs(wz - sz));
+    bool stalemate_risk = !escapes && !is_block_attacked(id, weak_block, strong); //No escape reward for a stalemate
+    return (stalemate_risk ? 0 : 30 * (18 - escapes)) + 10 * edge - 10 * distance;
+}
+
 inline int Evaluation(char id, char side, bool full_eval) {
     int block, score = globals[id].material_position; Int343 bitboard;
 
@@ -811,6 +854,9 @@ inline int Evaluation(char id, char side, bool full_eval) {
             int danger = (globals[id].IsEndGame) ? GetSafeSphereRegionAttacksPercent(id, !side, block) : HasSafeCheck(id, !side, block) * 7;
             score += (side == white) ? -danger : danger;
         }
+
+        char mopup = globals[id].mopup;
+        if (mopup != both) score += (mopup == white) ? MopUp(id, white) : -MopUp(id, black);
     }
 
     return score * ((side == white) ? 1 : -1);
@@ -915,6 +961,31 @@ static inline int ScoreMove(char id, int list_index, long move, char side, char 
  
  ==================================
 \**********************************/
+#define MAX_REPEATED 64
+U64 RepeatedKeys[MAX_REPEATED]; //Positions seen twice at or before the root
+int RepeatedCount = 0;
+
+//Lists the game's positions (root included) that occurred twice; set once per search
+static void FindRepeatedKeys(U64 root_key) {
+    RepeatedCount = 0;
+    bool root_listed = TURN > 0 && TurnList[TURN-1].key == root_key;
+    for (int i = TURN - 1; i >= 0 && RepeatedCount < MAX_REPEATED; i--) {
+        U64 key = TurnList[i].key;
+        int count = (key == root_key && !root_listed);
+        for (int j = 0; j < TURN; j++) count += TurnList[j].key == key;
+        bool listed = false;
+        for (int k = 0; k < RepeatedCount; k++) listed |= RepeatedKeys[k] == key;
+        if (count >= 2 && !listed) RepeatedKeys[RepeatedCount++] = key;
+    }
+}
+
+//Draw in the search: a position repeated after the root, or seen a third time in the game
+static inline bool IsSearchRepetition(char id, int list_index, U64 key) {
+    for (int i = list_index - 4; i > 0; i -= 2) if (globals[id].path_keys[i] == key) return true;
+    for (int i = 0; i < RepeatedCount; i++) if (RepeatedKeys[i] == key) return true;
+    return false;
+}
+
 #define EMPTY_MOVE_THRESHOLD 150 //Plies without a capture or tetra move before a draw (75 moves each)
 
 static inline bool IsRepeated(U64 new_position) {
@@ -1326,6 +1397,8 @@ static inline int QSearch(char id, int ply_depth, int list_index, int ply, char 
 static inline int SubSearch(const char id, const int ply_depth, const int list_index, const char side, const U64 hash_key, const bool CanDoNullMove, int alpha, int beta) {
      if (ABORT_GAME) return 0;
      if (IsDeadPosition(id)) return DRAW_VALUE;
+     globals[id].path_keys[list_index] = hash_key;
+     if (IsSearchRepetition(id, list_index, hash_key)) return DRAW_VALUE;
      if (ply_depth <= 0 || StopGame(id) || list_index >= DEPTH) return QSearch(id, QDEPTH, 0, list_index, side, hash_key, alpha, beta);
 
     //Set PV Length. This must occur here at the top.
@@ -1506,6 +1579,7 @@ static inline int RootSearch(char id, int ply_depth, char side, int alpha, int b
     char type, capture, promotion; int source, target; long move; U64 hash_key; 
     U64 start_key = BuildTranspositionKey(side);
     int list_index = 0;
+    globals[id].path_keys[0] = start_key;
     int sphere_source = GetSphereSource(id, side);
     bool in_check = is_block_attacked(id, sphere_source, !side);
     int static_eval = Evaluation(id, side, false);
@@ -1706,6 +1780,9 @@ static inline SearchResult FindBestMove(char side) {
     for (int id = 0; id < thread_count; id++) {
         globals[id].CleanAndBuild(id, IsEndGame);
     }
+    char mopup = IsEndGame ? MopUpSide(0) : both;
+    for (int id = 0; id < thread_count; id++) globals[id].mopup = mopup;
+    FindRepeatedKeys(BuildTranspositionKey(side));
 
     //Generate Threads
     for (int id = 0; id < thread_count; id++) {
