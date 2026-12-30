@@ -298,7 +298,7 @@ inline Int343 GetCubeMoves(char id, int block) {
     return attacks;
 }
 
-//NOTE: Used for See XRay Calculations
+//Slider moves for a given occupancy (used by SEE)
 inline Int343 GetOctaMoves(Int343 occ, int block) {
     Int343 attacks = octa_edge_masks[block];
 
@@ -312,7 +312,7 @@ inline Int343 GetOctaMoves(Int343 occ, int block) {
     return attacks;
 }
 
-//NOTE: Used for See XRay Calculations
+//Slider moves for a given occupancy (used by SEE)
 inline Int343 GetCubeMoves(Int343 occ, int block) {
     Int343 attacks = cube_edge_masks[block];
 
@@ -718,7 +718,7 @@ inline Int343 GetAttacksTo(char id, int block) {
                         (tetra_attacks[white][block] & globals[id].bitboards[t]) | 
                         (dodeca_attacks[block] & (globals[id].bitboards[D] | globals[id].bitboards[d])) |
                         (GetOctaMoves(id, block) & (globals[id].bitboards[O] | globals[id].bitboards[I] | globals[id].bitboards[o] | globals[id].bitboards[i])) |
-                        (GetCubeMoves(id, block) & (globals[id].bitboards[C] | globals[id].bitboards[I] | globals[id].bitboards[c] | globals[id].bitboards[c])) |
+                        (GetCubeMoves(id, block) & (globals[id].bitboards[C] | globals[id].bitboards[I] | globals[id].bitboards[c] | globals[id].bitboards[i])) |
                         (sphere_attacks[block] & (globals[id].bitboards[S] | globals[id].bitboards[s]));                         
     return attacks;
 }
@@ -881,13 +881,10 @@ static inline Int343 getLeastValuablePiece(char id, Int343 attadef, char side, c
 //See = Static Exchange Evaluation
 //Needed for scoring captures. Returns a positive, negative or zero value.
 //Positive value is good, zero value is draw, and negative is bad
-//TODO: Improve how XRay Moves are handled in SEE. There are some inefficiencies
 static inline int See(char id, char side, char piece, char capture, int source, int target) {
     int gain[32], d = 0;
-    Int343 mayXray =    globals[id].bitboards[T] | globals[id].bitboards[t] | 
-                        globals[id].bitboards[O] | globals[id].bitboards[o] |
-                        globals[id].bitboards[C] | globals[id].bitboards[c] |
-                        globals[id].bitboards[I] | globals[id].bitboards[i];
+    Int343 *bb = globals[id].bitboards;
+    Int343 octas = bb[O] | bb[o] | bb[I] | bb[i], cubes = bb[C] | bb[c] | bb[I] | bb[i]; //Sliders by line type
 
     Int343 fromSet; SetBit(fromSet, source);
     Int343 occ = globals[id].occupancies[both];
@@ -902,10 +899,9 @@ static inline int See(char id, char side, char piece, char capture, int source, 
         attadef ^= fromSet; // reset bit in set to traverse
         occ     ^= fromSet; // reset bit in temporary occupancy (for x-Rays)
 
-        if ( IsSet((fromSet & mayXray)) ) {
-            mayXray ^= fromSet;
-            attadef |= (GetOctaMoves(occ, target) | GetCubeMoves(occ, target)) & (mayXray ^ attadef);
-        }
+        //X-rays: a piece leaving one of the target's lines can uncover a slider of that line type behind it
+        if (IsSet(fromSet & octa_lines[target])) attadef |= GetOctaMoves(occ, target) & octas & occ;
+        else if (IsSet(fromSet & cube_lines[target])) attadef |= GetCubeMoves(occ, target) & cubes & occ;
 
         fromSet  = getLeastValuablePiece (id, attadef, side, piece);
 
