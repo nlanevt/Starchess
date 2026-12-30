@@ -1837,7 +1837,7 @@ void ClearMiscTables() {
 
 // init all variables
 void init_variables()
-{   //TODO: Separate the static variables from the new_game variables
+{
 
     //Static variables
     init_attacks();
